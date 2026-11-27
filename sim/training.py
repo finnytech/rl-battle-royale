@@ -1,118 +1,115 @@
-"""Custom Designed RL Engine (Agent #000) — `training.py`.
+"""Custom Designed RL Engine (Agent #000) in PyTorch — `training.py`.
 
-Our custom architecture that competes against the 249 premade Flax PPO agents:
-- Spatial Danger Attention Head: weighs incoming threats (NPC cars, disaster origin, ring border)
-- Residual Limb-Coordinator MLP: coordinates 4-limb locomotion + grab/throw timing
-- Intrinsic Tactical Reward Shaping:
-  * Bonus for staying safe inside shrinking ring margin
-  * Bonus for dodging fast-approaching NPC cars
-  * Bonus for grabbing/throwing opponents near the red ring border
+Competes against the 249 premade PPO agents with:
+- Spatial Danger Attention Head (Self, Ring, Cars, Disaster)
+- Residual Limb-Coordinator MLP
+- Intrinsic Tactical Reward Shaping (ring safety, car dodging, edge throws)
 """
 
-from typing import Any
-import jax
-import jax.numpy as jnp
-import flax.linen as nn
-import optax
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 
 class SpatialDangerAttention(nn.Module):
-    embed_dim: int = 64
+    def __init__(self, embed_dim: int = 128):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.self_proj = nn.Linear(26, embed_dim)
+        self.ring_proj = nn.Linear(4, embed_dim)
+        self.car_proj = nn.Linear(6, embed_dim)
+        self.dis_proj = nn.Linear(9, embed_dim)
+        self.q_proj = nn.Linear(embed_dim, embed_dim)
+        self.k_proj = nn.Linear(embed_dim, embed_dim)
+        self.v_proj = nn.Linear(embed_dim, embed_dim)
+        self.norm = nn.LayerNorm(embed_dim)
 
-    @nn.compact
-    def __call__(self, obs: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
-        # Split observation into self-state, ring-state, car-threat, and disaster-threat tokens
-        self_tok = nn.Dense(self.embed_dim)(obs[..., :26])
-        ring_tok = nn.Dense(self.embed_dim)(obs[..., 26:30])
-        car_tok = nn.Dense(self.embed_dim)(obs[..., 30:36])
-        dis_tok = nn.Dense(self.embed_dim)(obs[..., 36:45])
-
-        tokens = jnp.stack([self_tok, ring_tok, car_tok, dis_tok], axis=-2)  # [..., 4, D]
-        q = nn.Dense(self.embed_dim)(self_tok)[..., None, :]                  # [..., 1, D]
-        k = nn.Dense(self.embed_dim)(tokens)
-        v = nn.Dense(self.embed_dim)(tokens)
-
-        scores = jnp.sum(q * k, axis=-1) / jnp.sqrt(float(self.embed_dim))
-        attn_weights = jax.nn.softmax(scores, axis=-1)                        # [..., 4]
-        context = jnp.sum(attn_weights[..., None] * v, axis=-2)               # [..., D]
-        return nn.LayerNorm()(self_tok + context), attn_weights
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        s = self.self_proj(obs[..., :26])
+        r = self.ring_proj(obs[..., 26:30])
+        c = self.car_proj(obs[..., 30:36])
+        d = self.dis_proj(obs[..., 36:45])
+        tokens = torch.stack([s, r, c, d], dim=-2)  # [..., 4, D]
+        q = self.q_proj(s).unsqueeze(-2)            # [..., 1, D]
+        k = self.k_proj(tokens)
+        v = self.v_proj(tokens)
+        scores = torch.sum(q * k, dim=-1) / math.sqrt(float(self.embed_dim))
+        attn = F.softmax(scores, dim=-1)            # [..., 4]
+        ctx = torch.sum(attn.unsqueeze(-1) * v, dim=-2)
+        return self.norm(s + ctx), attn
 
 
 class CustomApexEngine(nn.Module):
-    """Custom Actor-Critic with Spatial Danger Attention + Residual Limb Policy."""
-    action_dim: int = 11
-    hidden_dim: int = 128
+    def __init__(self, obs_dim: int = 64, action_dim: int = 11, hidden_dim: int = 128):
+        super().__init__()
+        self.attn = SpatialDangerAttention(hidden_dim)
+        self.fc1 = nn.Linear(hidden_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.limb_head = nn.Linear(hidden_dim, 8)
+        self.tactic_head = nn.Linear(hidden_dim, 3)
+        self.value_head = nn.Linear(hidden_dim, 1)
+        self.log_std = nn.Parameter(torch.full((action_dim,), -0.4))
 
-    @nn.compact
-    def __call__(self, obs: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-        ctx, attn_weights = SpatialDangerAttention(embed_dim=self.hidden_dim)(obs)
-        h1 = nn.silu(nn.Dense(self.hidden_dim)(ctx))
-        h2 = nn.silu(nn.Dense(self.hidden_dim)(h1)) + h1  # Residual block
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx, attn_weights = self.attn(obs)
+        h1 = F.silu(self.fc1(ctx))
+        h2 = F.silu(self.fc2(h1)) + h1
+        mean = torch.cat([torch.tanh(self.limb_head(h2)), torch.tanh(self.tactic_head(h2))], dim=-1)
+        val = self.value_head(h2).squeeze(-1)
+        return mean, self.log_std, val, attn_weights
 
-        # Separate specialized heads: locomotion (8), steering/grab/jump (3)
-        limb_mean = nn.tanh(nn.Dense(8)(h2))
-        tactic_mean = nn.tanh(nn.Dense(3)(h2))
-        mean = jnp.concatenate([limb_mean, tactic_mean], axis=-1)
+    @torch.no_grad()
+    def step_policy(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mean, log_std, val, attn = self.forward(obs)
+        std = torch.exp(torch.clamp(log_std, -3.0, 0.4))
+        action = torch.clamp(mean + std * torch.randn_like(mean), -1.0, 1.0)
+        log_prob = -0.5 * torch.sum(
+            ((action - mean) / (std + 1e-6)) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi),
+            dim=-1,
+        )
+        return action, log_prob, val, attn
 
-        log_std = self.param("log_std", nn.initializers.constant(-0.4), (self.action_dim,))
-        value = nn.Dense(1)(h2)[..., 0]
-        return mean, log_std, value, attn_weights
 
+@torch.no_grad()
+def compute_custom_intrinsic_reward(obs: torch.Tensor, action: torch.Tensor, base_reward: torch.Tensor) -> torch.Tensor:
+    dist_to_edge = float(obs[25].item()) * 210.0
+    car_dist = float(torch.linalg.norm(obs[30:32] * 100.0).item())
+    is_grabbing = float(obs[36].item()) > 0.5
 
-def compute_custom_intrinsic_reward(obs: jnp.ndarray, action: jnp.ndarray, base_reward: jnp.ndarray) -> jnp.ndarray:
-    """Shape rewards for Agent #000 to master ring safety, car dodging, and edge throws."""
-    dist_to_edge = obs[25] * 210.0
-    car_dist = jnp.linalg.norm(obs[30:32] * 100.0)
-    is_grabbing = obs[36] > 0.5
-
-    # Reward staying at least 18m inside the red ring
-    ring_safety = jnp.where(dist_to_edge > 18.0, 0.04, -0.15)
-    # Reward dodging close NPC cars
-    car_dodge = jnp.where((car_dist < 14.0) & (jnp.linalg.norm(action[:8]) > 0.4), 0.12, 0.0)
-    # Reward throwing when near the ring border
-    edge_throw = jnp.where(is_grabbing & (dist_to_edge < 35.0) & (action[9] < -0.35), 1.5, 0.0)
-
+    ring_safety = 0.04 if dist_to_edge > 18.0 else -0.15
+    car_dodge = 0.12 if (car_dist < 14.0 and float(torch.linalg.norm(action[:8]).item()) > 0.4) else 0.0
+    edge_throw = 1.5 if (is_grabbing and dist_to_edge < 35.0 and float(action[9].item()) < -0.35) else 0.0
     return base_reward + ring_safety + car_dodge + edge_throw
-
-
-def init_custom_engine(key: jax.Array, obs_dim: int = 64, action_dim: int = 11, lr: float = 4e-4):
-    model = CustomApexEngine(action_dim=action_dim)
-    tx = optax.chain(optax.clip_by_global_norm(0.5), optax.adam(lr))
-    params = model.init(key, jnp.zeros((obs_dim,), dtype=jnp.float32))
-    opt_state = tx.init(params)
-    return model, params, tx, opt_state
-
-
-def step_custom_policy(model: CustomApexEngine, params: Any, obs: jnp.ndarray, key: jax.Array):
-    mean, log_std, value, attn_weights = model.apply(params, obs)
-    std = jnp.exp(jnp.clip(log_std, -3.0, 0.4))
-    action = jnp.clip(mean + std * jax.random.normal(key, mean.shape), -1.0, 1.0)
-    log_prob = -0.5 * jnp.sum(((action - mean) / (std + 1e-6)) ** 2 + 2 * log_std + jnp.log(2 * jnp.pi), axis=-1)
-    return action, log_prob, value, attn_weights
 
 
 def update_custom_engine(
     model: CustomApexEngine,
-    params: Any,
-    opt_state: Any,
-    tx: optax.GradientTransformation,
-    obs_batch: jnp.ndarray,     # [T, obs_dim]
-    act_batch: jnp.ndarray,     # [T, action_dim]
-    old_lp_batch: jnp.ndarray,  # [T]
-    adv_batch: jnp.ndarray,     # [T]
-    ret_batch: jnp.ndarray,     # [T]
-):
-    def loss_fn(p):
-        means, log_stds, values, _ = jax.vmap(lambda x: model.apply(p, x))(obs_batch)
-        stds = jnp.exp(jnp.clip(log_stds, -3.0, 0.4))
-        new_lp = -0.5 * jnp.sum(((act_batch - means) / (stds + 1e-6)) ** 2 + 2 * log_stds + jnp.log(2 * jnp.pi), axis=-1)
-        ratio = jnp.exp(new_lp - old_lp_batch)
-        adv_norm = (adv_batch - jnp.mean(adv_batch)) / (jnp.std(adv_batch) + 1e-6)
-        clip_loss = -jnp.mean(jnp.minimum(ratio * adv_norm, jnp.clip(ratio, 0.8, 1.2) * adv_norm))
-        val_loss = 0.5 * jnp.mean((values - ret_batch) ** 2)
-        entropy = jnp.mean(jnp.sum(log_stds + 0.5 * jnp.log(2 * jnp.pi * jnp.e), axis=-1))
-        return clip_loss + 0.5 * val_loss - 0.015 * entropy
+    optimizer: torch.optim.Optimizer,
+    obs_batch: torch.Tensor,     # [T, obs_dim]
+    act_batch: torch.Tensor,     # [T, action_dim]
+    old_lp_batch: torch.Tensor,  # [T]
+    adv_batch: torch.Tensor,     # [T]
+    ret_batch: torch.Tensor,     # [T]
+    mark_step_fn=None,
+) -> float:
+    mean, log_std, values, _ = model(obs_batch)
+    std = torch.exp(torch.clamp(log_std, -3.0, 0.4))
+    new_lp = -0.5 * torch.sum(
+        ((act_batch - mean) / (std + 1e-6)) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi),
+        dim=-1,
+    )
+    ratio = torch.exp(new_lp - old_lp_batch)
+    adv_norm = (adv_batch - adv_batch.mean()) / (adv_batch.std() + 1e-6)
+    clip_loss = -torch.mean(torch.minimum(ratio * adv_norm, torch.clamp(ratio, 0.8, 1.2) * adv_norm))
+    val_loss = 0.5 * torch.mean((values - ret_batch) ** 2)
+    entropy = torch.mean(torch.sum(log_std + 0.5 * math.log(2.0 * math.pi * math.e), dim=-1))
+    loss = clip_loss + 0.5 * val_loss - 0.015 * entropy
 
-    loss, grads = jax.value_and_grad(loss_fn)(params)
-    updates, new_opt_state = tx.update(grads, opt_state, params)
-    return optax.apply_updates(params, updates), new_opt_state, loss
+    optimizer.zero_grad()
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+    optimizer.step()
+    if mark_step_fn is not None:
+        mark_step_fn()
+    return float(loss.item())

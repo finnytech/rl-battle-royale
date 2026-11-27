@@ -1,43 +1,95 @@
-"""Main TPU v5e Runner for 250-Agent 410m Ring RL Battle Royale.
+"""Main PyTorch Runner (TPU v5e via torch_xla, CUDA GPU, or CPU) with Google Drive Checkpointing.
 
-Usage in Google Colab (TPU v5e-1):
-  1. Set Colab Secret `SIM_INGEST_KEY` and `WORKER_INGEST_URL` (https://<your-worker>.workers.dev/api/ingest)
-  2. Run `python -m sim.run_colab`
+Saves & auto-resumes RL training state (`CustomApexEngine`, `BatchedPremadePopulation`,
+optimizers, `round_num`, and `round_wins`) to Google Drive when mounted at `/content/drive/MyDrive`.
 """
 
 import os
 import time
 import numpy as np
-import jax
-import jax.numpy as jnp
+import torch
 
 from sim.config import SimConfig
 from sim.disasters import get_disaster_label
 from sim.sim_core import get_observations, reset_sim, step_sim
-from sim.premade_agents import init_premade_population, sample_premade_actions, update_premade_population
-from sim.training import (
-    compute_custom_intrinsic_reward,
-    init_custom_engine,
-    step_custom_policy,
-    update_custom_engine,
-)
+from sim.premade_agents import BatchedPremadePopulation, update_premade_population
+from sim.training import CustomApexEngine, compute_custom_intrinsic_reward, update_custom_engine
 from sim.telemetry_client import TelemetryClient, get_ingest_key
 
 
-def _pack_frame(state, attn_weights, round_wins, cfg: SimConfig, events: list[str]) -> dict:
-    """Pack compact JSON telemetry frame for the Cloudflare Worker -> Three.js Web Dashboard."""
-    pos_np = np.asarray(state.pos)
-    hp_np = np.asarray(state.hp)
-    alive_np = np.asarray(state.alive)
-    yaw_np = np.asarray(state.yaw)
-    limb_np = np.asarray(state.limb_angles)
-    grab_np = np.asarray(state.grab_target)
-    car_pos_np = np.asarray(state.car_pos)
-    car_active_np = np.asarray(state.car_active)
+def _get_device_and_mark_step():
+    try:
+        import torch_xla.core.xla_model as xm  # type: ignore
+        dev = xm.xla_device()
+        print(f"[TPU-Sim] Using PyTorch/XLA TPU device: {dev}")
+        return dev, xm.mark_step
+    except Exception:
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            print(f"[GPU-Sim] Using CUDA device: {torch.cuda.get_device_name(0)}")
+            return dev, None
+        print("[CPU-Sim] Using CPU device")
+        return torch.device("cpu"), None
 
-    agents_compact = []
-    for i in range(cfg.num_agents):
-        agents_compact.append([
+
+def _get_checkpoint_path() -> str:
+    drive_root = "/content/drive/MyDrive"
+    if os.path.isdir(drive_root):
+        ckpt_dir = os.path.join(drive_root, "rl_battle_royale_checkpoints")
+    else:
+        ckpt_dir = os.path.join(os.getcwd(), "checkpoints")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    return os.path.join(ckpt_dir, "checkpoint_latest.pt")
+
+
+def _save_checkpoint(path: str, cust_model, cust_opt, prem_pop, prem_opt, round_num: int, round_wins: list[int]) -> None:
+    tmp_path = path + ".tmp"
+    torch.save(
+        {
+            "round_num": round_num,
+            "round_wins": round_wins,
+            "custom_model": cust_model.state_dict(),
+            "custom_opt": cust_opt.state_dict(),
+            "premade_pop": prem_pop.state_dict(),
+            "premade_opt": prem_opt.state_dict(),
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, path)
+    print(f"[Checkpoint] Saved RL training state (Round #{round_num}) -> {path}")
+
+
+def _load_checkpoint(path: str, cust_model, cust_opt, prem_pop, prem_opt, device: torch.device) -> tuple[int, list[int]]:
+    if not os.path.isfile(path):
+        return 1, [0] * 250
+    try:
+        data = torch.load(path, map_location=device)
+        cust_model.load_state_dict(data["custom_model"])
+        cust_opt.load_state_dict(data["custom_opt"])
+        prem_pop.load_state_dict(data["premade_pop"])
+        prem_opt.load_state_dict(data["premade_opt"])
+        r_num = int(data.get("round_num", 1))
+        r_wins = list(data.get("round_wins", [0] * 250))
+        print(f"[Checkpoint] Resumed RL training from Round #{r_num} ({path})")
+        return r_num, r_wins
+    except Exception as exc:
+        print(f"[Checkpoint] Could not load {path}: {exc}")
+        return 1, [0] * 250
+
+
+def _pack_frame(state, attn_weights: torch.Tensor, round_wins: list[int], cfg: SimConfig, events: list[str]) -> dict:
+    pos_np = state.pos.detach().cpu().numpy()
+    hp_np = state.hp.detach().cpu().numpy()
+    alive_np = state.alive.detach().cpu().numpy()
+    yaw_np = state.yaw.detach().cpu().numpy()
+    limb_np = state.limb_angles.detach().cpu().numpy()
+    grab_np = state.grab_target.detach().cpu().numpy()
+    car_pos_np = state.car_pos.detach().cpu().numpy()
+    car_active_np = state.car_active.detach().cpu().numpy()
+    attn_np = attn_weights.detach().cpu().numpy()
+
+    agents_compact = [
+        [
             round(float(pos_np[i, 0]), 2),
             round(float(pos_np[i, 1]), 2),
             round(float(pos_np[i, 2]), 2),
@@ -47,7 +99,9 @@ def _pack_frame(state, attn_weights, round_wins, cfg: SimConfig, events: list[st
             int(grab_np[i]),
             round(float(limb_np[i, 0, 0]), 2),
             round(float(limb_np[i, 1, 0]), 2),
-        ])
+        ]
+        for i in range(cfg.num_agents)
+    ]
 
     cars_compact = [
         [round(float(car_pos_np[c, 0]), 2), round(float(car_pos_np[c, 2]), 2)]
@@ -57,13 +111,11 @@ def _pack_frame(state, attn_weights, round_wins, cfg: SimConfig, events: list[st
 
     dis_id = int(state.disaster.disaster_id)
     alive_count = int(np.sum(alive_np))
-
-    # Top 10 leaderboard by HP + survival + round wins
     top_indices = np.argsort(-(alive_np * 1000.0 + hp_np + np.array(round_wins) * 200.0))[:10]
     leaderboard = [
         {
             "id": int(idx),
-            "isCustom": idx == cfg.custom_agent_id,
+            "isCustom": int(idx) == cfg.custom_agent_id,
             "hp": round(float(hp_np[idx]), 1),
             "alive": bool(alive_np[idx]),
             "wins": int(round_wins[idx]),
@@ -83,7 +135,7 @@ def _pack_frame(state, attn_weights, round_wins, cfg: SimConfig, events: list[st
             "id": dis_id,
             "name": get_disaster_label(dis_id),
             "category": int(state.disaster.category),
-            "origin": [round(float(x), 1) for x in np.asarray(state.disaster.origin)],
+            "origin": [round(float(x), 1) for x in state.disaster.origin.detach().cpu().numpy()],
             "intensity": round(float(state.disaster.intensity), 2),
             "timer": round(float(state.disaster.timer), 1),
         },
@@ -92,7 +144,7 @@ def _pack_frame(state, attn_weights, round_wins, cfg: SimConfig, events: list[st
             "alive": bool(alive_np[cfg.custom_agent_id]),
             "hp": round(float(hp_np[cfg.custom_agent_id]), 1),
             "wins": int(round_wins[cfg.custom_agent_id]),
-            "attn": [round(float(x), 3) for x in np.asarray(attn_weights)],
+            "attn": [round(float(x), 3) for x in attn_np],
         },
         "cars": cars_compact,
         "agents": agents_compact,
@@ -103,116 +155,100 @@ def _pack_frame(state, attn_weights, round_wins, cfg: SimConfig, events: list[st
 
 def main() -> None:
     cfg = SimConfig()
-    print(f"[TPU-Sim] JAX devices: {jax.devices()}")
+    device, mark_step = _get_device_and_mark_step()
+
     worker_url = os.environ.get("WORKER_INGEST_URL", "http://127.0.0.1:8787/api/ingest")
     telemetry = TelemetryClient(worker_url, get_ingest_key())
 
-    key = jax.random.PRNGKey(42)
-    k_sim, k_cust, k_prem = jax.random.split(key, 3)
+    cust_model = CustomApexEngine(cfg.obs_dim, cfg.action_dim).to(device)
+    cust_opt = torch.optim.Adam(cust_model.parameters(), lr=4e-4)
+    prem_pop = BatchedPremadePopulation(cfg.num_agents - 1, cfg.obs_dim, cfg.action_dim).to(device)
+    prem_opt = torch.optim.Adam(prem_pop.parameters(), lr=3e-4)
 
-    state = reset_sim(k_sim, cfg, round_num=1)
-    cust_model, cust_params, cust_tx, cust_opt = init_custom_engine(k_cust, cfg.obs_dim, cfg.action_dim)
-    prem_model, prem_params, prem_tx, prem_opt = init_premade_population(
-        k_prem, cfg.num_agents - 1, cfg.obs_dim, cfg.action_dim
-    )
+    ckpt_path = _get_checkpoint_path()
+    round_num, round_wins = _load_checkpoint(ckpt_path, cust_model, cust_opt, prem_pop, prem_opt, device)
 
-    @jax.jit
-    def jit_rollout_step(st, cp, pp, rng):
-        k1, k2 = jax.random.split(rng)
-        obs = get_observations(st, cfg)
-        c_act, c_lp, c_val, attn = step_custom_policy(cust_model, cp, obs[0], k1)
-        p_act, p_lp, p_val = sample_premade_actions(prem_model, pp, obs[1:], k2)
-        actions = jnp.concatenate([c_act[None, :], p_act], axis=0)
-        next_st, rewards, done = step_sim(st, actions, cfg)
-        c_rew = compute_custom_intrinsic_reward(obs[0], c_act, rewards[0])
-        rewards = rewards.at[0].set(c_rew)
-        return next_st, obs, actions, rewards, c_lp, c_val, p_lp, p_val, attn, done
-
-    jit_update_custom = jax.jit(lambda p, o, obs, act, lp, adv, ret: update_custom_engine(cust_model, p, o, cust_tx, obs, act, lp, adv, ret))
-    jit_update_premade = jax.jit(lambda p, o, obs, act, lp, adv, ret: update_premade_population(prem_model, p, o, prem_tx, obs, act, lp, adv, ret))
-
-    rollout_len = 64
-    round_wins = [0] * cfg.num_agents
-    events: list[str] = ["Simulation initialized on TPU! 410m Red Ring active."]
+    state = reset_sim(cfg, device, round_num=round_num)
+    events: list[str] = [f"Simulation live on {device}! 410m Red Ring active."]
     prev_alive = np.ones(cfg.num_agents, dtype=bool)
     prev_dis_id = int(state.disaster.disaster_id)
+    rollout_len = 64
 
-    while True:
-        obs_buf, act_buf, rew_buf = [], [], []
-        clp_buf, cval_buf, plp_buf, pval_buf = [], [], [], []
-        last_attn = jnp.array([0.25, 0.25, 0.25, 0.25])
+    try:
+        while True:
+            obs_buf, act_buf, rew_buf = [], [], []
+            clp_buf, cval_buf, plp_buf, pval_buf = [], [], [], []
+            last_attn = torch.full((4,), 0.25, device=device)
 
-        for _ in range(rollout_len):
-            key, step_key = jax.random.split(key)
-            state, obs, actions, rewards, c_lp, c_val, p_lp, p_val, last_attn, done = jit_rollout_step(
-                state, cust_params, prem_params, step_key
-            )
-            obs_buf.append(obs)
-            act_buf.append(actions)
-            rew_buf.append(rewards)
-            clp_buf.append(c_lp)
-            cval_buf.append(c_val)
-            plp_buf.append(p_lp)
-            pval_buf.append(p_val)
+            for _ in range(rollout_len):
+                obs = get_observations(state, cfg)
+                c_act, c_lp, c_val, last_attn = cust_model.step_policy(obs[0])
+                p_act, p_lp, p_val = prem_pop.sample_actions(obs[1:])
+                actions = torch.cat([c_act.unsqueeze(0), p_act], dim=0)
 
-            # Event tracking for live Kill-Feed
-            cur_alive = np.asarray(state.alive)
-            eliminated = np.where(prev_alive & (~cur_alive))[0]
-            for eid in eliminated[:3]:
-                tag = "CUSTOM #000" if eid == 0 else f"Agent #{eid:03d}"
-                reason = "0 HP" if float(state.hp[eid]) <= 0.0 else "RING OUT"
-                events.append(f"{tag} eliminated ({reason})")
-            prev_alive = cur_alive
+                state, rewards, done = step_sim(state, actions, cfg)
+                rewards[0] = compute_custom_intrinsic_reward(obs[0], c_act, rewards[0])
+                if mark_step is not None:
+                    mark_step()
 
-            cur_dis_id = int(state.disaster.disaster_id)
-            if cur_dis_id != prev_dis_id:
-                events.append(f"DISASTER: {get_disaster_label(cur_dis_id)}")
-                prev_dis_id = cur_dis_id
+                obs_buf.append(obs)
+                act_buf.append(actions)
+                rew_buf.append(rewards)
+                clp_buf.append(c_lp)
+                cval_buf.append(c_val)
+                plp_buf.append(p_lp)
+                pval_buf.append(p_val)
 
-            # Push telemetry frame
-            telemetry.push_frame(_pack_frame(state, last_attn, round_wins, cfg, events))
+                cur_alive = state.alive.detach().cpu().numpy()
+                eliminated = np.where(prev_alive & (~cur_alive))[0]
+                for eid in eliminated[:3]:
+                    tag = "CUSTOM #000" if eid == 0 else f"Agent #{eid:03d}"
+                    reason = "0 HP" if float(state.hp[eid].item()) <= 0.0 else "RING OUT"
+                    events.append(f"{tag} eliminated ({reason})")
+                prev_alive = cur_alive
 
-            if bool(done):
-                winners = np.where(cur_alive)[0]
-                if len(winners) > 0:
-                    w = int(winners[0])
-                    round_wins[w] += 1
-                    w_name = "CUSTOM #000" if w == 0 else f"Agent #{w:03d}"
-                    events.append(f"WINNER Round #{int(state.round_num)}: {w_name}!")
-                key, r_key = jax.random.split(key)
-                state = reset_sim(r_key, cfg, round_num=int(state.round_num) + 1)
-                prev_alive = np.ones(cfg.num_agents, dtype=bool)
-                break
+                cur_dis_id = int(state.disaster.disaster_id)
+                if cur_dis_id != prev_dis_id:
+                    events.append(f"DISASTER: {get_disaster_label(cur_dis_id)}")
+                    prev_dis_id = cur_dis_id
 
-            time.sleep(0.015)
+                telemetry.push_frame(_pack_frame(state, last_attn, round_wins, cfg, events))
 
-        if len(obs_buf) >= 16:
-            obs_t = jnp.stack(obs_buf)
-            act_t = jnp.stack(act_buf)
-            rew_t = jnp.stack(rew_buf)
-            clp_t = jnp.stack(clp_buf)
-            cval_t = jnp.stack(cval_buf)
-            plp_t = jnp.stack(plp_buf)
-            pval_t = jnp.stack(pval_buf)
+                if done:
+                    winners = np.where(cur_alive)[0]
+                    if len(winners) > 0:
+                        w = int(winners[0])
+                        round_wins[w] += 1
+                        w_name = "CUSTOM #000" if w == 0 else f"Agent #{w:03d}"
+                        events.append(f"WINNER Round #{state.round_num}: {w_name}!")
+                    round_num = state.round_num + 1
+                    _save_checkpoint(ckpt_path, cust_model, cust_opt, prem_pop, prem_opt, round_num, round_wins)
+                    state = reset_sim(cfg, device, round_num=round_num)
+                    prev_alive = np.ones(cfg.num_agents, dtype=bool)
+                    break
 
-            # Simple discounted returns
-            gamma = 0.99
-            rets = np.zeros_like(np.asarray(rew_t))
-            running = np.zeros((cfg.num_agents,), dtype=np.float32)
-            rew_np = np.asarray(rew_t)
-            for t_idx in reversed(range(len(obs_buf))):
-                running = rew_np[t_idx] + gamma * running
-                rets[t_idx] = running
-            rets_j = jnp.asarray(rets)
+                time.sleep(0.015)
 
-            c_adv = rets_j[:, 0] - cval_t
-            cust_params, cust_opt, _ = jit_update_custom(
-                cust_params, cust_opt, obs_t[:, 0], act_t[:, 0], clp_t, c_adv, rets_j[:, 0]
-            )
-            p_adv = rets_j[:, 1:] - pval_t
-            prem_params, prem_opt, _ = jit_update_premade(
-                prem_params, prem_opt, obs_t[:, 1:], act_t[:, 1:], plp_t, p_adv, rets_j[:, 1:]
-            )
+            if len(obs_buf) >= 16:
+                obs_t = torch.stack(obs_buf)
+                act_t = torch.stack(act_buf)
+                rew_t = torch.stack(rew_buf)
+                clp_t = torch.stack(clp_buf)
+                cval_t = torch.stack(cval_buf)
+                plp_t = torch.stack(plp_buf)
+                pval_t = torch.stack(pval_buf)
+
+                rets = torch.zeros_like(rew_t)
+                running = torch.zeros(cfg.num_agents, device=device)
+                for t_idx in reversed(range(len(obs_buf))):
+                    running = rew_t[t_idx] + 0.99 * running
+                    rets[t_idx] = running
+
+                update_custom_engine(cust_model, cust_opt, obs_t[:, 0], act_t[:, 0], clp_t, rets[:, 0] - cval_t, rets[:, 0], mark_step)
+                update_premade_population(prem_pop, prem_opt, obs_t[:, 1:], act_t[:, 1:], plp_t, rets[:, 1:] - pval_t, rets[:, 1:], mark_step)
+    except KeyboardInterrupt:
+        _save_checkpoint(ckpt_path, cust_model, cust_opt, prem_pop, prem_opt, state.round_num, round_wins)
+        telemetry.close()
 
 
 if __name__ == "__main__":

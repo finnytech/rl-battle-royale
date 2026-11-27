@@ -1,100 +1,89 @@
-"""249 Premade JAX/Flax PPO Agents (vmapped on TPU v5e).
+"""249 Premade Batched PyTorch PPO Agents (runs in parallel on TPU/XLA, CUDA, CPU).
 
-Each of the 249 agents (#001..#249) has its own independent parameter tree,
-updated in parallel via `jax.vmap` so all 249 policies run in < 1 ms on TPU v5e.
+Uses batched weight tensors [249, in_dim, out_dim] so all 249 independent
+policies execute and update in a single vectorized forward/backward pass.
 """
 
-from typing import Any
-import jax
-import jax.numpy as jnp
-import flax.linen as nn
-import optax
+import math
+import torch
+import torch.nn as nn
 
 
-class PremadeActorCritic(nn.Module):
-    action_dim: int = 11
-    hidden_dim: int = 64
+class BatchedPremadePopulation(nn.Module):
+    def __init__(self, num_agents: int = 249, obs_dim: int = 64, action_dim: int = 11, hidden_dim: int = 64):
+        super().__init__()
+        self.num_agents = num_agents
+        self.action_dim = action_dim
 
-    @nn.compact
-    def __call__(self, x: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-        h = nn.tanh(nn.Dense(self.hidden_dim)(x))
-        h = nn.tanh(nn.Dense(self.hidden_dim)(h))
-        mean = nn.tanh(nn.Dense(self.action_dim)(h))
-        log_std = self.param("log_std", nn.initializers.constant(-0.5), (self.action_dim,))
-        value = nn.Dense(1)(h)[..., 0]
-        return mean, log_std, value
+        def _init_w(in_d: int, out_d: int) -> nn.Parameter:
+            scale = math.sqrt(2.0 / in_d)
+            return nn.Parameter(torch.randn(num_agents, in_d, out_d) * scale)
 
+        self.w1 = _init_w(obs_dim, hidden_dim)
+        self.b1 = nn.Parameter(torch.zeros(num_agents, hidden_dim))
+        self.w2 = _init_w(hidden_dim, hidden_dim)
+        self.b2 = nn.Parameter(torch.zeros(num_agents, hidden_dim))
+        self.w_act = _init_w(hidden_dim, action_dim)
+        self.b_act = nn.Parameter(torch.zeros(num_agents, action_dim))
+        self.w_val = _init_w(hidden_dim, 1)
+        self.b_val = nn.Parameter(torch.zeros(num_agents, 1))
+        self.log_std = nn.Parameter(torch.full((num_agents, action_dim), -0.5))
 
-def init_premade_population(
-    key: jax.Array,
-    num_premade: int = 249,
-    obs_dim: int = 64,
-    action_dim: int = 11,
-    lr: float = 3e-4,
-) -> tuple[PremadeActorCritic, Any, optax.GradientTransformation, Any]:
-    """Initialize 249 independent Flax parameter trees and optimizer states via vmap."""
-    model = PremadeActorCritic(action_dim=action_dim)
-    tx = optax.chain(optax.clip_by_global_norm(0.5), optax.adam(lr))
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """obs: [249, obs_dim] or [T, 249, obs_dim]."""
+        if obs.dim() == 2:
+            h = torch.tanh(torch.einsum("ni,nio->no", obs, self.w1) + self.b1)
+            h = torch.tanh(torch.einsum("ni,nio->no", h, self.w2) + self.b2)
+            mean = torch.tanh(torch.einsum("ni,nio->no", h, self.w_act) + self.b_act)
+            val = (torch.einsum("ni,nio->no", h, self.w_val) + self.b_val).squeeze(-1)
+            return mean, self.log_std, val
 
-    dummy_obs = jnp.zeros((obs_dim,), dtype=jnp.float32)
-    keys = jax.random.split(key, num_premade)
-    params = jax.vmap(lambda k: model.init(k, dummy_obs))(keys)
-    opt_state = jax.vmap(tx.init)(params)
-    return model, params, tx, opt_state
+        # [T, 249, obs_dim]
+        h = torch.tanh(torch.einsum("tni,nio->tno", obs, self.w1) + self.b1.unsqueeze(0))
+        h = torch.tanh(torch.einsum("tni,nio->tno", h, self.w2) + self.b2.unsqueeze(0))
+        mean = torch.tanh(torch.einsum("tni,nio->tno", h, self.w_act) + self.b_act.unsqueeze(0))
+        val = (torch.einsum("tni,nio->tno", h, self.w_val) + self.b_val.unsqueeze(0)).squeeze(-1)
+        return mean, self.log_std.unsqueeze(0), val
 
-
-def sample_premade_actions(
-    model: PremadeActorCritic,
-    params: Any,
-    obs: jnp.ndarray,
-    key: jax.Array,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Sample actions for all 249 premade agents in parallel. obs: [249, obs_dim]."""
-    means, log_stds, values = jax.vmap(model.apply)(params, obs)
-    stds = jnp.exp(jnp.clip(log_stds, -3.0, 0.5))
-    eps = jax.random.normal(key, means.shape)
-    actions = jnp.clip(means + stds * eps, -1.0, 1.0)
-    log_probs = -0.5 * jnp.sum(((actions - means) / (stds + 1e-6)) ** 2 + 2 * log_stds + jnp.log(2 * jnp.pi), axis=-1)
-    return actions, log_probs, values
+    @torch.no_grad()
+    def sample_actions(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mean, log_std, val = self.forward(obs)
+        std = torch.exp(torch.clamp(log_std, -3.0, 0.5))
+        actions = torch.clamp(mean + std * torch.randn_like(mean), -1.0, 1.0)
+        log_prob = -0.5 * torch.sum(
+            ((actions - mean) / (std + 1e-6)) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi),
+            dim=-1,
+        )
+        return actions, log_prob, val
 
 
 def update_premade_population(
-    model: PremadeActorCritic,
-    params: Any,
-    opt_state: Any,
-    tx: optax.GradientTransformation,
-    obs_batch: jnp.ndarray,       # [T, 249, obs_dim]
-    act_batch: jnp.ndarray,       # [T, 249, action_dim]
-    old_lp_batch: jnp.ndarray,    # [T, 249]
-    adv_batch: jnp.ndarray,       # [T, 249]
-    ret_batch: jnp.ndarray,       # [T, 249]
-) -> tuple[Any, Any, jnp.ndarray]:
-    """Single-step vectorized PPO update across all 249 independent agents."""
-
-    def loss_single(p, o, a, old_lp, adv, ret):
-        means, log_stds, values = jax.vmap(lambda x: model.apply(p, x))(o)
-        stds = jnp.exp(jnp.clip(log_stds, -3.0, 0.5))
-        new_lp = -0.5 * jnp.sum(((a - means) / (stds + 1e-6)) ** 2 + 2 * log_stds + jnp.log(2 * jnp.pi), axis=-1)
-        ratio = jnp.exp(new_lp - old_lp)
-        adv_norm = (adv - jnp.mean(adv)) / (jnp.std(adv) + 1e-6)
-        clip_loss = -jnp.mean(jnp.minimum(ratio * adv_norm, jnp.clip(ratio, 0.8, 1.2) * adv_norm))
-        val_loss = 0.5 * jnp.mean((values - ret) ** 2)
-        entropy = jnp.mean(jnp.sum(log_stds + 0.5 * jnp.log(2 * jnp.pi * jnp.e), axis=-1))
-        return clip_loss + 0.5 * val_loss - 0.01 * entropy
-
-    def update_one(p, opt_s, o, a, lp, adv, ret):
-        loss, grads = jax.value_and_grad(loss_single)(p, o, a, lp, adv, ret)
-        updates, new_opt_s = tx.update(grads, opt_s, p)
-        return optax.apply_updates(p, updates), new_opt_s, loss
-
-    # Transpose [T, 249, ...] -> [249, T, ...] for vmap over agents
-    new_params, new_opt_state, losses = jax.vmap(update_one)(
-        params,
-        opt_state,
-        jnp.swapaxes(obs_batch, 0, 1),
-        jnp.swapaxes(act_batch, 0, 1),
-        jnp.swapaxes(old_lp_batch, 0, 1),
-        jnp.swapaxes(adv_batch, 0, 1),
-        jnp.swapaxes(ret_batch, 0, 1),
+    pop: BatchedPremadePopulation,
+    optimizer: torch.optim.Optimizer,
+    obs_batch: torch.Tensor,     # [T, 249, obs_dim]
+    act_batch: torch.Tensor,     # [T, 249, action_dim]
+    old_lp_batch: torch.Tensor,  # [T, 249]
+    adv_batch: torch.Tensor,     # [T, 249]
+    ret_batch: torch.Tensor,     # [T, 249]
+    mark_step_fn=None,
+) -> float:
+    mean, log_std, values = pop(obs_batch)
+    std = torch.exp(torch.clamp(log_std, -3.0, 0.5))
+    new_lp = -0.5 * torch.sum(
+        ((act_batch - mean) / (std + 1e-6)) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi),
+        dim=-1,
     )
-    return new_params, new_opt_state, jnp.mean(losses)
+    ratio = torch.exp(new_lp - old_lp_batch)
+    adv_norm = (adv_batch - adv_batch.mean(dim=0, keepdim=True)) / (adv_batch.std(dim=0, keepdim=True) + 1e-6)
+    clip_loss = -torch.mean(torch.minimum(ratio * adv_norm, torch.clamp(ratio, 0.8, 1.2) * adv_norm))
+    val_loss = 0.5 * torch.mean((values - ret_batch) ** 2)
+    entropy = torch.mean(torch.sum(log_std + 0.5 * math.log(2.0 * math.pi * math.e), dim=-1))
+    loss = clip_loss + 0.5 * val_loss - 0.01 * entropy
+
+    optimizer.zero_grad()
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(pop.parameters(), 0.5)
+    optimizer.step()
+    if mark_step_fn is not None:
+        mark_step_fn()
+    return float(loss.item())

@@ -1,4 +1,2 @@
-jax
-flax
-optax
+torch
 numpy

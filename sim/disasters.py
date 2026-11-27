@@ -1,25 +1,19 @@
-"""210 Parametric Disasters & Chaos Events for JAX TPU v5e Simulation.
+"""210 Parametric Disasters & Chaos Events for PyTorch (TPU/XLA, CUDA, CPU)."""
 
-Organized into 6 categories x 35 variants = 210 distinct disasters,
-each parameterized cleanly so JAX `jit` / `lax.switch` executes with zero Python overhead.
-"""
-
-from typing import NamedTuple
-import jax
-import jax.numpy as jnp
+from dataclasses import dataclass
+import math
+import torch
 
 
-# 6 Core Categories (0..5), each with 35 procedural variants (total = 210)
 CATEGORY_NAMES = (
-    "NATURAL_DISASTER",   # 0..34:   Tsunami, Avalanche, Volcano, Earthquake, Tornado, Ice Age, Lightning
-    "NPC_VEHICLE_CHAOS",  # 35..69:  3 NPC Drift Cars, Monster Trucks, Freight Train, Bulldozers, Police Chase
-    "ARENA_MUTATION",     # 70..104: Tilting Baseplate, Sweep Beams, Trampolines, Quicksand, Bouncy Floor
-    "COSMIC_SCIFI",       # 105..139: Black Hole, UFO Abduction, Orbital Laser, Gravity Flip, EMP Limb-Lock
-    "MONSTER_INVASION",   # 140..174: Stampede Bulls, Kraken Tentacles, Zombie Wave, T-Rex, Angry Drones
-    "RAGDOLL_MAYHEM",     # 175..209: Super Knockback, Grab-Anchors, Hot Potato Bombs, Giant/Tiny Mode, Wrecking Balls
+    "NATURAL_DISASTER",   # 0..34
+    "NPC_VEHICLE_CHAOS",  # 35..69
+    "ARENA_MUTATION",     # 70..104
+    "COSMIC_SCIFI",       # 105..139
+    "MONSTER_INVASION",   # 140..174
+    "RAGDOLL_MAYHEM",     # 175..209
 )
 
-# Representative named highlights (mapped across the 210 IDs for HUD / Kill-Feed)
 DISASTER_SUBTYPES = {
     0: "Mega Tsunami (North)",
     1: "Double Tsunami (Cross)",
@@ -62,7 +56,6 @@ DISASTER_SUBTYPES = {
 
 
 def get_disaster_label(disaster_id: int) -> str:
-    """Return human-readable disaster name for any ID in 0..209."""
     if disaster_id in DISASTER_SUBTYPES:
         return f"#{disaster_id + 1:03d} {DISASTER_SUBTYPES[disaster_id]}"
     cat_idx = min(max(disaster_id // 35, 0), 5)
@@ -71,51 +64,48 @@ def get_disaster_label(disaster_id: int) -> str:
     return f"#{disaster_id + 1:03d} {cat_short} Var-{variant}"
 
 
-class DisasterParams(NamedTuple):
-    disaster_id: jnp.ndarray      # int32 [0..209]
-    category: jnp.ndarray         # int32 [0..5]
-    intensity: jnp.ndarray        # float32 [0.8..2.2]
-    origin: jnp.ndarray           # float32 [3] (x, y, z)
-    direction: jnp.ndarray        # float32 [3] unit vector
-    timer: jnp.ndarray            # float32 remaining seconds
-    gravity_mult: jnp.ndarray     # float32
-    friction_mult: jnp.ndarray    # float32
-    knockback_mult: jnp.ndarray   # float32
-    tilt_xz: jnp.ndarray          # float32 [2] arena tilt acceleration
+@dataclass
+class DisasterParams:
+    disaster_id: int
+    category: int
+    intensity: float
+    origin: torch.Tensor       # [3]
+    direction: torch.Tensor    # [3]
+    timer: float
+    gravity_mult: float
+    friction_mult: float
+    knockback_mult: float
+    tilt_xz: torch.Tensor      # [2]
 
 
-def sample_disaster(key: jax.Array, ring_radius: jnp.ndarray, sudden_death: jnp.ndarray) -> DisasterParams:
-    """Sample one of the 210 disasters with randomized origin, direction, and intensity."""
-    k1, k2, k3, k4 = jax.random.split(key, 4)
-    disaster_id = jax.random.randint(k1, (), 0, 210, dtype=jnp.int32)
+def sample_disaster(ring_radius: float, sudden_death: bool, device: torch.device) -> DisasterParams:
+    disaster_id = int(torch.randint(0, 210, (1,)).item())
     category = disaster_id // 35
     variant = disaster_id % 35
 
-    base_intensity = 0.9 + 0.035 * variant.astype(jnp.float32)
-    intensity = jnp.where(sudden_death, base_intensity * 1.35, base_intensity)
+    base_intensity = 0.9 + 0.035 * variant
+    intensity = base_intensity * (1.35 if sudden_death else 1.0)
 
-    angle = jax.random.uniform(k2, (), minval=0.0, maxval=2.0 * jnp.pi)
-    dist = jax.random.uniform(k3, (), minval=0.0, maxval=jnp.maximum(ring_radius * 0.75, 5.0))
-    origin = jnp.array([dist * jnp.cos(angle), 0.0, dist * jnp.sin(angle)], dtype=jnp.float32)
+    angle = float(torch.rand(1).item() * 2.0 * math.pi)
+    dist = float(torch.rand(1).item() * max(ring_radius * 0.75, 5.0))
+    origin = torch.tensor([dist * math.cos(angle), 0.0, dist * math.sin(angle)], device=device, dtype=torch.float32)
 
-    dir_angle = jax.random.uniform(k4, (), minval=0.0, maxval=2.0 * jnp.pi)
-    direction = jnp.array([jnp.cos(dir_angle), 0.0, jnp.sin(dir_angle)], dtype=jnp.float32)
+    dir_angle = float(torch.rand(1).item() * 2.0 * math.pi)
+    direction = torch.tensor([math.cos(dir_angle), 0.0, math.sin(dir_angle)], device=device, dtype=torch.float32)
 
-    # Category-specific physics mutators
-    gravity_mult = jnp.where(
-        category == 3,
-        jnp.where(variant % 3 == 0, 0.35, jnp.where(variant % 3 == 1, 2.2, 1.0)),
-        1.0,
-    )
-    friction_mult = jnp.where(
-        (category == 0) & (variant % 5 == 3),
-        0.05,  # Ice Age
-        jnp.where((category == 2) & (variant % 4 == 2), 0.2, 1.0),
-    )
-    knockback_mult = jnp.where(category == 5, 2.2 + 0.05 * variant, 1.0)
+    gravity_mult = 1.0
+    if category == 3:
+        gravity_mult = 0.35 if (variant % 3 == 0) else (2.2 if (variant % 3 == 1) else 1.0)
 
-    tilt_mag = jnp.where(category == 2, 4.5 * intensity, 0.0)
-    tilt_xz = jnp.array([tilt_mag * direction[0], tilt_mag * direction[2]], dtype=jnp.float32)
+    friction_mult = 1.0
+    if category == 0 and (variant % 5 == 3):
+        friction_mult = 0.05  # Ice Age
+    elif category == 2 and (variant % 4 == 2):
+        friction_mult = 0.2
+
+    knockback_mult = (2.2 + 0.05 * variant) if category == 5 else 1.0
+    tilt_mag = 4.5 * intensity if category == 2 else 0.0
+    tilt_xz = torch.tensor([tilt_mag * float(direction[0]), tilt_mag * float(direction[2])], device=device, dtype=torch.float32)
 
     return DisasterParams(
         disaster_id=disaster_id,
@@ -123,7 +113,7 @@ def sample_disaster(key: jax.Array, ring_radius: jnp.ndarray, sudden_death: jnp.
         intensity=intensity,
         origin=origin,
         direction=direction,
-        timer=jnp.array(12.0, dtype=jnp.float32),
+        timer=12.0,
         gravity_mult=gravity_mult,
         friction_mult=friction_mult,
         knockback_mult=knockback_mult,
@@ -132,83 +122,66 @@ def sample_disaster(key: jax.Array, ring_radius: jnp.ndarray, sudden_death: jnp.
 
 
 def compute_disaster_forces_and_damage(
-    pos: jnp.ndarray,
-    vel: jnp.ndarray,
-    alive: jnp.ndarray,
+    pos: torch.Tensor,
+    alive: torch.Tensor,
     disaster: DisasterParams,
-    ring_radius: jnp.ndarray,
-    t: jnp.ndarray,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Compute per-agent external force [N, 3] and damage-per-second [N] from active disaster.
-
-    Fully vectorized over all 250 agents for TPU v5e execution.
-    """
+    ring_radius: float,
+    t: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
     n = pos.shape[0]
+    device = pos.device
     cat = disaster.category
     inten = disaster.intensity
-    rel = pos - disaster.origin[None, :]  # [N, 3]
-    dist_xz = jnp.sqrt(rel[:, 0] ** 2 + rel[:, 2] ** 2 + 1e-5)
-    radial_xz = jnp.stack([rel[:, 0] / dist_xz, jnp.zeros(n), rel[:, 2] / dist_xz], axis=-1)
+    rel = pos - disaster.origin.unsqueeze(0)
+    dist_xz = torch.sqrt(rel[:, 0] ** 2 + rel[:, 2] ** 2 + 1e-5)
+    zeros_n = torch.zeros(n, device=device, dtype=torch.float32)
+    radial_xz = torch.stack([rel[:, 0] / dist_xz, zeros_n, rel[:, 2] / dist_xz], dim=-1)
 
-    # 0: Natural Disaster (Tsunami sweep, Volcano radial blast, Tornado vortex)
-    wave_pos = disaster.origin + disaster.direction * ((12.0 - disaster.timer) * 28.0 - ring_radius)
-    wave_dist = jnp.abs(jnp.sum((pos - wave_pos[None, :]) * disaster.direction[None, :], axis=-1))
-    in_wave = wave_dist < 18.0
-    tsunami_force = jnp.where(
-        in_wave[:, None],
-        (disaster.direction[None, :] * 38.0 + jnp.array([[0.0, 14.0, 0.0]])) * inten,
-        jnp.zeros((n, 3)),
-    )
-    vortex_tan = jnp.stack([-rel[:, 2] / dist_xz, jnp.zeros(n), rel[:, 0] / dist_xz], axis=-1)
-    tornado_pull = jnp.where(
-        (dist_xz < 45.0)[:, None],
-        (-radial_xz * 22.0 + vortex_tan * 28.0 + jnp.array([[0.0, 22.0, 0.0]])) * inten,
-        jnp.zeros((n, 3)),
-    )
-    nat_force = jnp.where((disaster.disaster_id % 2) == 0, tsunami_force, tornado_pull)
-    nat_dmg = jnp.where(in_wave | (dist_xz < 16.0), 14.0 * inten, 0.0)
+    force = torch.zeros((n, 3), device=device, dtype=torch.float32)
+    dmg = torch.zeros(n, device=device, dtype=torch.float32)
 
-    # 1: NPC Vehicle Chaos (handled explicitly by NPC car bodies, plus shockwave turbulence)
-    veh_force = jnp.zeros((n, 3))
-    veh_dmg = jnp.zeros(n)
+    if cat == 0:  # Natural Disaster (Tsunami, Tornado, Volcano)
+        if disaster.disaster_id % 2 == 0:
+            wave_pos = disaster.origin + disaster.direction * ((12.0 - disaster.timer) * 28.0 - ring_radius)
+            wave_dist = torch.abs(torch.sum((pos - wave_pos.unsqueeze(0)) * disaster.direction.unsqueeze(0), dim=-1))
+            in_wave = wave_dist < 18.0
+            push = (disaster.direction.unsqueeze(0) * 38.0 + torch.tensor([[0.0, 14.0, 0.0]], device=device)) * inten
+            force = torch.where(in_wave.unsqueeze(-1), push, force)
+            dmg = torch.where(in_wave | (dist_xz < 16.0), torch.full_like(dmg, 14.0 * inten), dmg)
+        else:
+            vortex_tan = torch.stack([-rel[:, 2] / dist_xz, zeros_n, rel[:, 0] / dist_xz], dim=-1)
+            in_vortex = dist_xz < 45.0
+            pull = (-radial_xz * 22.0 + vortex_tan * 28.0 + torch.tensor([[0.0, 22.0, 0.0]], device=device)) * inten
+            force = torch.where(in_vortex.unsqueeze(-1), pull, force)
+            dmg = torch.where(dist_xz < 16.0, torch.full_like(dmg, 14.0 * inten), dmg)
 
-    # 2: Arena Mutation (Tilting baseplate + Sweep beam + Bouncy floor)
-    beam_angle = t * (1.8 + 0.03 * inten)
-    beam_dir = jnp.array([jnp.cos(beam_angle), 0.0, jnp.sin(beam_angle)])
-    proj = jnp.sum(pos * beam_dir[None, :], axis=-1)
-    perp = jnp.linalg.norm(pos - proj[:, None] * beam_dir[None, :], axis=-1)
-    hit_beam = (perp < 3.5) & (pos[:, 1] < 2.2) & (proj > 0.0)
-    sweep_tan = jnp.array([-beam_dir[2], 0.5, beam_dir[0]])
-    arena_force = (
-        jnp.array([[disaster.tilt_xz[0], 0.0, disaster.tilt_xz[1]]])
-        + jnp.where(hit_beam[:, None], sweep_tan[None, :] * 55.0 * inten, 0.0)
-    )
-    arena_dmg = jnp.where(hit_beam, 24.0 * inten, 0.0)
+    elif cat == 2:  # Arena Mutation (Tilting + Sweep Beam)
+        beam_angle = t * (1.8 + 0.03 * inten)
+        beam_dir = torch.tensor([math.cos(beam_angle), 0.0, math.sin(beam_angle)], device=device)
+        proj = torch.sum(pos * beam_dir.unsqueeze(0), dim=-1)
+        perp = torch.linalg.norm(pos - proj.unsqueeze(-1) * beam_dir.unsqueeze(0), dim=-1)
+        hit_beam = (perp < 3.5) & (pos[:, 1] < 2.2) & (proj > 0.0)
+        sweep_tan = torch.tensor([[-beam_dir[2], 0.5, beam_dir[0]]], device=device)
+        tilt_f = torch.tensor([[float(disaster.tilt_xz[0]), 0.0, float(disaster.tilt_xz[1])]], device=device)
+        force = tilt_f + torch.where(hit_beam.unsqueeze(-1), sweep_tan * 55.0 * inten, torch.zeros_like(force))
+        dmg = torch.where(hit_beam, torch.full_like(dmg, 24.0 * inten), dmg)
 
-    # 3: Cosmic / Sci-Fi (Black hole pull + Orbital laser ring)
-    bh_pull = -radial_xz * (650.0 / (dist_xz[:, None] + 8.0)) * inten
-    laser_hit = jnp.abs(dist_xz - (jnp.sin(t * 2.0) * 0.5 + 0.5) * ring_radius) < 4.0
-    scifi_force = bh_pull
-    scifi_dmg = jnp.where(laser_hit | (dist_xz < 6.0), 32.0 * inten, 0.0)
+    elif cat == 3:  # Cosmic / Sci-Fi (Black Hole + Orbital Laser)
+        force = -radial_xz * (650.0 / (dist_xz.unsqueeze(-1) + 8.0)) * inten
+        laser_r = (math.sin(t * 2.0) * 0.5 + 0.5) * ring_radius
+        laser_hit = torch.abs(dist_xz - laser_r) < 4.0
+        dmg = torch.where(laser_hit | (dist_xz < 6.0), torch.full_like(dmg, 32.0 * inten), dmg)
 
-    # 4: Monster Invasion (Stampede / Kraken outer-ring slam)
-    near_edge = dist_xz > (ring_radius - 28.0)
-    kraken_force = jnp.where(
-        near_edge[:, None],
-        (-radial_xz * 18.0 + jnp.array([[0.0, 18.0, 0.0]])) * inten,
-        jnp.zeros((n, 3)),
-    )
-    monster_dmg = jnp.where(near_edge, 15.0 * inten, 0.0)
+    elif cat == 4:  # Monster Invasion (Kraken / Stampede outer ring)
+        near_edge = dist_xz > (ring_radius - 28.0)
+        push = (-radial_xz * 18.0 + torch.tensor([[0.0, 18.0, 0.0]], device=device)) * inten
+        force = torch.where(near_edge.unsqueeze(-1), push, force)
+        dmg = torch.where(near_edge, torch.full_like(dmg, 15.0 * inten), dmg)
 
-    # 5: Ragdoll Mayhem (Wrecking ball / Hot potato pulse)
-    pulse = jnp.sin(t * 4.0) > 0.85
-    mayhem_force = jnp.where(pulse, radial_xz * 26.0 * inten + jnp.array([[0.0, 12.0, 0.0]]), jnp.zeros((n, 3)))
-    mayhem_dmg = jnp.where(pulse & (dist_xz < 30.0), 12.0 * inten, 0.0)
+    elif cat == 5:  # Ragdoll Mayhem (Pulse)
+        if math.sin(t * 4.0) > 0.85:
+            force = radial_xz * 26.0 * inten + torch.tensor([[0.0, 12.0, 0.0]], device=device)
+            dmg = torch.where(dist_xz < 30.0, torch.full_like(dmg, 12.0 * inten), dmg)
 
-    # Select active category force & damage
-    forces = jnp.stack([nat_force, veh_force, arena_force, scifi_force, kraken_force, mayhem_force], axis=0)
-    dmgs = jnp.stack([nat_dmg, veh_dmg, arena_dmg, scifi_dmg, monster_dmg, mayhem_dmg], axis=0)
-
-    total_force = forces[cat] * alive[:, None]
-    total_dmg = dmgs[cat] * alive
-    return total_force, total_dmg
+    alive_f = alive.float()
+    return force * alive_f.unsqueeze(-1), dmg * alive_f

@@ -1,4 +1,4 @@
-"""Main PyTorch Runner (TPU v5e via torch_xla, CUDA GPU, or CPU) with Google Drive Checkpointing.
+"""Main PyTorch Runner (TPU v5e via native torch.tpu / torch_xla, CUDA GPU, or CPU) with Google Drive Checkpointing.
 
 Saves & auto-resumes RL training state (`CustomApexEngine`, `BatchedPremadePopulation`,
 optimizers, `round_num`, and `round_wins`) to Google Drive when mounted at `/content/drive/MyDrive`.
@@ -18,18 +18,31 @@ from sim.telemetry_client import TelemetryClient, get_ingest_key
 
 
 def _get_device_and_mark_step():
+    # 1. Native PyTorch TPU backend (PrivateUse1 'tpu' on modern Colab TPU v5e)
+    try:
+        if hasattr(torch, "tpu") and torch.tpu.is_available():
+            dev = torch.device("tpu")
+            print(f"[TPU-Sim] Using native PyTorch TPU device: {dev}")
+            return dev, None
+    except Exception:
+        pass
+
+    # 2. Legacy torch_xla TPU backend
     try:
         import torch_xla.core.xla_model as xm  # type: ignore
         dev = xm.xla_device()
         print(f"[TPU-Sim] Using PyTorch/XLA TPU device: {dev}")
         return dev, xm.mark_step
     except Exception:
-        if torch.cuda.is_available():
-            dev = torch.device("cuda")
-            print(f"[GPU-Sim] Using CUDA device: {torch.cuda.get_device_name(0)}")
-            return dev, None
-        print("[CPU-Sim] Using CPU device")
-        return torch.device("cpu"), None
+        pass
+
+    # 3. CUDA GPU or CPU fallback
+    if torch.cuda.is_available():
+        dev = torch.device("cuda")
+        print(f"[GPU-Sim] Using CUDA device: {torch.cuda.get_device_name(0)}")
+        return dev, None
+    print("[CPU-Sim] Using CPU device")
+    return torch.device("cpu"), None
 
 
 def _get_checkpoint_path() -> str:

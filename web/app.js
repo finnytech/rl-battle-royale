@@ -1,16 +1,17 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
 const NUM_AGENTS = 250;
 const container = document.getElementById("canvas-container");
 
-// --- Scene, Camera, Renderer (Daylight Outdoor Stadium) ---
+// --- Scene, Camera, Renderer (Full-Scale Daylight Stadium, Close Zoom Enabled) ---
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87ceeb);
-scene.fog = new THREE.FogExp2(0x9bd0eb, 0.00075);
+scene.fog = new THREE.FogExp2(0x9bd0eb, 0.00065);
 
-const camera = new THREE.PerspectiveCamera(50, container.clientWidth / container.clientHeight, 0.5, 2500);
-camera.position.set(0, 95, 195);
+const camera = new THREE.PerspectiveCamera(50, container.clientWidth / container.clientHeight, 0.25, 2600);
+camera.position.set(0, 48, 115);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
 renderer.setSize(container.clientWidth, container.clientHeight);
@@ -24,10 +25,121 @@ container.appendChild(renderer.domElement);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.06;
-controls.maxPolarAngle = Math.PI * 0.465;
-controls.minDistance = 14;
-controls.maxDistance = 420;
-controls.target.set(0, 2, 0);
+controls.maxPolarAngle = Math.PI * 0.485;
+controls.minDistance = 2.2;   // Zoom right up to any robot's visor & armor plates!
+controls.maxDistance = 440;
+controls.target.set(0, 2.5, 0);
+
+// --- Helper: Bake flat vertex colors into a BufferGeometry for merged multi-material low-poly meshes ---
+function colorizeGeo(geo, hex, tx = 0, ty = 0, tz = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) {
+  const g = geo.index ? geo.toNonIndexed() : geo.clone();
+  const mat = new THREE.Matrix4().compose(
+    new THREE.Vector3(tx, ty, tz),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
+    new THREE.Vector3(sx, sy, sz)
+  );
+  g.applyMatrix4(mat);
+  g.computeVertexNormals();
+  const count = g.attributes.position.count;
+  const col = new THREE.Color(hex);
+  const colors = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    colors[i * 3] = col.r;
+    colors[i * 3 + 1] = col.g;
+    colors[i * 3 + 2] = col.b;
+  }
+  g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  // Strip UVs if inconsistent before merging
+  if (g.attributes.uv) g.deleteAttribute("uv");
+  return g;
+}
+
+// --- 64-PART SUPER-DETAILED LOW-POLY MECH BUILDER (6 Articulated Sub-Assemblies) ---
+function buildDetailedMechGeometries() {
+  const DARK = 0x1e293b;
+  const STEEL = 0x475569;
+  const ARMOR = 0xe2e8f0;  // Tinted per-instance by InstancedMesh color!
+  const TRIM = 0x94a3b8;
+  const GLOW = 0x38bdf8;
+  const CORE = 0xfef08a;
+
+  // 1. TORSO ASSEMBLY (18 distinct 3D parts)
+  const torsoParts = [
+    colorizeGeo(new THREE.BoxGeometry(0.92, 0.72, 0.56), ARMOR, 0, 0.22, 0),            // Main upper chest
+    colorizeGeo(new THREE.BoxGeometry(0.76, 0.36, 0.64), ARMOR, 0, 0.32, 0.04, 0.15),   // Angled chest breastplate
+    colorizeGeo(new THREE.BoxGeometry(0.62, 0.42, 0.44), STEEL, 0, -0.22, 0),           // Abdomen core
+    colorizeGeo(new THREE.BoxGeometry(0.78, 0.24, 0.52), DARK, 0, -0.46, 0),            // Pelvis chassis
+    colorizeGeo(new THREE.CylinderGeometry(0.16, 0.16, 0.1, 8), DARK, 0, 0.28, 0.34, Math.PI / 2), // Reactor housing
+    colorizeGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.12, 8), CORE, 0, 0.28, 0.35, Math.PI / 2), // Glowing reactor core
+    colorizeGeo(new THREE.BoxGeometry(0.28, 0.16, 0.48), TRIM, -0.34, 0.62, 0, 0, 0, 0.18), // L clavicle guard
+    colorizeGeo(new THREE.BoxGeometry(0.28, 0.16, 0.48), TRIM, 0.34, 0.62, 0, 0, 0, -0.18), // R clavicle guard
+    colorizeGeo(new THREE.BoxGeometry(0.14, 0.38, 0.42), DARK, -0.46, 0.14, 0),         // L rib vent
+    colorizeGeo(new THREE.BoxGeometry(0.14, 0.38, 0.42), DARK, 0.46, 0.14, 0),          // R rib vent
+    colorizeGeo(new THREE.BoxGeometry(0.68, 0.64, 0.32), STEEL, 0, 0.22, -0.38),        // Jetpack main frame
+    colorizeGeo(new THREE.CylinderGeometry(0.12, 0.17, 0.34, 8), DARK, -0.2, -0.08, -0.44, 0.12), // L thruster nozzle
+    colorizeGeo(new THREE.CylinderGeometry(0.12, 0.17, 0.34, 8), DARK, 0.2, -0.08, -0.44, 0.12),  // R thruster nozzle
+    colorizeGeo(new THREE.CylinderGeometry(0.08, 0.1, 0.08, 8), GLOW, -0.2, -0.24, -0.46, 0.12),  // L thruster glow
+    colorizeGeo(new THREE.CylinderGeometry(0.08, 0.1, 0.08, 8), GLOW, 0.2, -0.24, -0.46, 0.12),   // R thruster glow
+    colorizeGeo(new THREE.BoxGeometry(0.26, 0.14, 0.24), TRIM, 0, -0.2, -0.26),         // Lower spine plate
+    colorizeGeo(new THREE.CylinderGeometry(0.14, 0.18, 0.22, 8), DARK, 0, 0.66, 0),     // Neck collar
+    colorizeGeo(new THREE.CylinderGeometry(0.04, 0.04, 0.28, 6), TRIM, -0.14, 0.64, 0.06, 0, 0, -0.2), // Neck piston L
+  ];
+
+  // 2. HEAD ASSEMBLY (12 distinct 3D parts)
+  const headParts = [
+    colorizeGeo(new THREE.BoxGeometry(0.56, 0.48, 0.58), ARMOR, 0, 0.04, 0),            // Main helmet cranium
+    colorizeGeo(new THREE.BoxGeometry(0.46, 0.22, 0.64), ARMOR, 0, 0.16, 0.02, 0.12),   // Brow brow-ridge
+    colorizeGeo(new THREE.BoxGeometry(0.50, 0.16, 0.14), GLOW, 0, 0.04, 0.29),          // Glowing cyber visor
+    colorizeGeo(new THREE.BoxGeometry(0.42, 0.16, 0.48), STEEL, 0, -0.18, 0.06),        // Jaw / chin guard
+    colorizeGeo(new THREE.BoxGeometry(0.12, 0.26, 0.36), TRIM, -0.30, -0.02, 0.04),     // L cheek plate
+    colorizeGeo(new THREE.BoxGeometry(0.12, 0.26, 0.36), TRIM, 0.30, -0.02, 0.04),      // R cheek plate
+    colorizeGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.10, 8), DARK, -0.32, 0.04, -0.02, 0, 0, Math.PI / 2), // L ear pod
+    colorizeGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.10, 8), DARK, 0.32, 0.04, -0.02, 0, 0, Math.PI / 2),  // R ear pod
+    colorizeGeo(new THREE.BoxGeometry(0.10, 0.18, 0.54), ARMOR, 0, 0.32, -0.02),        // Top helmet crest fin
+    colorizeGeo(new THREE.CylinderGeometry(0.02, 0.03, 0.42, 6), DARK, -0.28, 0.36, -0.12, -0.15), // L comms antenna
+    colorizeGeo(new THREE.CylinderGeometry(0.02, 0.03, 0.34, 6), DARK, 0.28, 0.32, -0.12, -0.15),  // R comms antenna
+    colorizeGeo(new THREE.SphereGeometry(0.045, 6, 6), GLOW, -0.28, 0.56, -0.15),       // Antenna sensor tip
+  ];
+
+  // 3. ARM ASSEMBLY Builder (8 distinct 3D parts per arm -> 16 total)
+  function makeArm(side) {
+    return [
+      colorizeGeo(new THREE.BoxGeometry(0.38, 0.34, 0.44), ARMOR, side * 0.06, 0.28, 0, 0, 0, -side * 0.18), // Shoulder pauldron
+      colorizeGeo(new THREE.SphereGeometry(0.15, 8, 8), DARK, 0, 0.18, 0),                                   // Shoulder ball joint
+      colorizeGeo(new THREE.BoxGeometry(0.24, 0.36, 0.26), STEEL, 0, -0.04, 0),                              // Bicep armor
+      colorizeGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.26, 8), DARK, 0, -0.24, 0, 0, 0, Math.PI / 2),    // Elbow hinge
+      colorizeGeo(new THREE.BoxGeometry(0.28, 0.38, 0.30), ARMOR, 0, -0.46, 0.04),                           // Forearm gauntlet
+      colorizeGeo(new THREE.CylinderGeometry(0.10, 0.10, 0.10, 8), TRIM, 0, -0.66, 0.04),                    // Wrist cuff
+      colorizeGeo(new THREE.BoxGeometry(0.20, 0.18, 0.22), DARK, 0, -0.78, 0.05),                            // Mech palm
+      colorizeGeo(new THREE.BoxGeometry(0.08, 0.18, 0.14), TRIM, side * 0.07, -0.90, 0.10, 0.25),            // Articulated claw finger
+    ];
+  }
+
+  // 4. LEG ASSEMBLY Builder (9 distinct 3D parts per leg -> 18 total)
+  function makeLeg(side) {
+    return [
+      colorizeGeo(new THREE.SphereGeometry(0.16, 8, 8), DARK, 0, 0.42, 0),                                   // Hip actuator ball
+      colorizeGeo(new THREE.BoxGeometry(0.34, 0.44, 0.38), ARMOR, 0, 0.18, 0),                               // Armored thigh
+      colorizeGeo(new THREE.BoxGeometry(0.30, 0.22, 0.16), TRIM, 0, -0.04, 0.22, -0.18),                     // Knee shield guard
+      colorizeGeo(new THREE.CylinderGeometry(0.12, 0.12, 0.32, 8), DARK, 0, -0.06, 0, 0, 0, Math.PI / 2),    // Knee hinge
+      colorizeGeo(new THREE.BoxGeometry(0.30, 0.46, 0.34), STEEL, 0, -0.32, -0.02),                          // Shin greave
+      colorizeGeo(new THREE.BoxGeometry(0.18, 0.24, 0.16), DARK, 0, -0.28, -0.22),                           // Calf thruster vent
+      colorizeGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.16, 8), DARK, 0, -0.56, 0),                       // Ankle piston
+      colorizeGeo(new THREE.BoxGeometry(0.36, 0.18, 0.56), DARK, 0, -0.68, 0.08),                            // Heavy mech boot sole
+      colorizeGeo(new THREE.BoxGeometry(0.32, 0.16, 0.24), ARMOR, 0, -0.60, 0.24, 0.2),                      // Armored toe cap
+    ];
+  }
+
+  // Total: 18 + 12 + 8 + 8 + 9 + 9 = 64 distinct 3D parts per robot!
+  return {
+    torso: mergeGeometries(torsoParts, false),
+    head: mergeGeometries(headParts, false),
+    armL: mergeGeometries(makeArm(-1), false),
+    armR: mergeGeometries(makeArm(1), false),
+    legL: mergeGeometries(makeLeg(-1), false),
+    legR: mergeGeometries(makeLeg(1), false),
+  };
+}
 
 // --- Daylight Sky Dome + Sun + Clouds ---
 function createSkyDome() {
@@ -45,57 +157,54 @@ function createSkyDome() {
   ctx.fillRect(0, 0, 64, 512);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(1400, 32, 20),
-    new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, depthWrite: false, fog: false })
+  scene.add(
+    new THREE.Mesh(
+      new THREE.SphereGeometry(1500, 32, 20),
+      new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, depthWrite: false, fog: false })
+    )
   );
-  scene.add(sky);
 }
 createSkyDome();
 
-// Lighting
-const hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0x3f6212, 0.95);
-scene.add(hemiLight);
+scene.add(new THREE.HemisphereLight(0xe0f2fe, 0x3f6212, 0.95));
 
 const sun = new THREE.DirectionalLight(0xfffbeb, 1.9);
 sun.position.set(180, 260, 140);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.camera.near = 40;
-sun.shadow.camera.far = 750;
-const shadowBound = 240;
-sun.shadow.camera.left = -shadowBound;
-sun.shadow.camera.right = shadowBound;
-sun.shadow.camera.top = shadowBound;
-sun.shadow.camera.bottom = -shadowBound;
+sun.shadow.camera.near = 30;
+sun.shadow.camera.far = 760;
+const sb = 240;
+sun.shadow.camera.left = -sb;
+sun.shadow.camera.right = sb;
+sun.shadow.camera.top = sb;
+sun.shadow.camera.bottom = -sb;
 sun.shadow.bias = -0.0005;
 scene.add(sun);
 
-// Stylized Drifting Clouds
 const clouds = [];
 function createClouds() {
   const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, flatShading: true });
   for (let i = 0; i < 18; i++) {
     const group = new THREE.Group();
-    const puffs = 3 + (i % 3);
-    for (let p = 0; p < puffs; p++) {
-      const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(12 + (p % 2) * 6, 1), cloudMat);
-      puff.position.set((p - 1.5) * 12, (p % 2) * 3, ((i + p) % 3 - 1) * 6);
-      puff.scale.set(1.4, 0.65, 1.0);
+    for (let p = 0; p < 3 + (i % 3); p++) {
+      const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(14 + (p % 2) * 6, 1), cloudMat);
+      puff.position.set((p - 1.5) * 14, (p % 2) * 3, ((i + p) % 3 - 1) * 7);
+      puff.scale.set(1.4, 0.6, 1.0);
       group.add(puff);
     }
     const ang = (i / 18) * Math.PI * 2;
-    const dist = 240 + (i % 4) * 140;
-    group.position.set(Math.cos(ang) * dist, 155 + (i % 3) * 28, Math.sin(ang) * dist);
+    const dist = 260 + (i % 4) * 140;
+    group.position.set(Math.cos(ang) * dist, 170 + (i % 3) * 30, Math.sin(ang) * dist);
     scene.add(group);
     clouds.push(group);
   }
 }
 createClouds();
 
-// Surrounding Ocean & Distant Mountain Ridge (No Black Void!)
+// Ocean & Distant Snow-Capped Mountains
 const ocean = new THREE.Mesh(
-  new THREE.PlaneGeometry(3600, 3600).rotateX(-Math.PI / 2),
+  new THREE.PlaneGeometry(3800, 3800).rotateX(-Math.PI / 2),
   new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.25, metalness: 0.15 })
 );
 ocean.position.y = -11;
@@ -106,15 +215,14 @@ function createDistantMountains() {
   const snowMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.9, flatShading: true });
   for (let i = 0; i < 32; i++) {
     const a = (i / 32) * Math.PI * 2;
-    const r = 680 + (i % 3) * 110;
-    const h = 90 + ((i * 37) % 130);
-    const w = 85 + ((i * 23) % 60);
+    const r = 700 + (i % 3) * 120;
+    const h = 95 + ((i * 37) % 140);
+    const w = 90 + ((i * 23) % 60);
     const mt = new THREE.Mesh(new THREE.ConeGeometry(w, h, 6), mtMat);
     mt.position.set(Math.cos(a) * r, h * 0.5 - 12, Math.sin(a) * r);
     mt.rotation.y = i;
     scene.add(mt);
-
-    if (h > 150) {
+    if (h > 155) {
       const cap = new THREE.Mesh(new THREE.ConeGeometry(w * 0.34, h * 0.34, 6), snowMat);
       cap.position.set(Math.cos(a) * r, h * 0.83 - 12, Math.sin(a) * r);
       cap.rotation.y = i;
@@ -124,7 +232,7 @@ function createDistantMountains() {
 }
 createDistantMountains();
 
-// --- Detailed Procedural Grass & Terrain Baseplate ---
+// --- High-Res Procedural Grass Baseplate (Full 540m x 540m Scale) ---
 function createGrassTexture() {
   const c = document.createElement("canvas");
   c.width = 512;
@@ -132,17 +240,17 @@ function createGrassTexture() {
   const ctx = c.getContext("2d");
   ctx.fillStyle = "#3f8f47";
   ctx.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 18000; i++) {
+  for (let i = 0; i < 24000; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
     const r = Math.random();
     ctx.fillStyle = r > 0.72 ? "#4ca653" : r > 0.4 ? "#367d3d" : "#2f6e35";
-    ctx.fillRect(x, y, 2, 4 + Math.random() * 3);
+    ctx.fillRect(x, y, 2, 3 + Math.random() * 3);
   }
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(34, 34);
+  tex.repeat.set(60, 60);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -155,44 +263,52 @@ baseplate.position.y = -6;
 baseplate.receiveShadow = true;
 scene.add(baseplate);
 
-// Concrete Island Retaining Wall
 const islandWall = new THREE.Mesh(
-  new THREE.BoxGeometry(550, 14, 550),
+  new THREE.BoxGeometry(554, 14, 554),
   new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.85 })
 );
 islandWall.position.y = -7.3;
 scene.add(islandWall);
 
-// --- Logical Arena Landmarks: Central Helipad Plaza + 4 Asphalt Roads + Stadium Floodlights ---
-function buildArenaLandmarks() {
-  // Central Concrete Plaza
-  const plaza = new THREE.Mesh(
-    new THREE.CylinderGeometry(24, 25, 0.28, 48),
-    new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.82 })
-  );
+// --- Full-Scale Arena Landmarks: Helipad + Painted H + Roads + Streetlamps + Grandstands + Containers ---
+function buildFullScaleArena() {
+  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85 });
+  const darkMetal = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.4 });
+  const yellowMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+
+  // Central Concrete Helipad Plaza with Painted "H"
+  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.3, 48), concreteMat);
   plaza.position.y = 0.05;
   plaza.receiveShadow = true;
   scene.add(plaza);
 
-  const plazaRing = new THREE.Mesh(
-    new THREE.RingGeometry(18.5, 20.0, 48).rotateX(-Math.PI / 2),
-    new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide })
-  );
-  plazaRing.position.y = 0.21;
+  const plazaRing = new THREE.Mesh(new THREE.RingGeometry(18.5, 20.0, 48).rotateX(-Math.PI / 2), yellowMat);
+  plazaRing.position.y = 0.22;
   scene.add(plazaRing);
 
-  // 4 Cardinal Asphalt Roads for NPC Drift Cars
+  // Painted "H" on Helipad
+  const hLeft = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.05, 16), yellowMat);
+  hLeft.position.set(-5.5, 0.22, 0);
+  const hRight = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.05, 16), yellowMat);
+  hRight.position.set(5.5, 0.22, 0);
+  const hMid = new THREE.Mesh(new THREE.BoxGeometry(11, 0.05, 2.2), yellowMat);
+  hMid.position.set(0, 0.22, 0);
+  scene.add(hLeft, hRight, hMid);
+
+  // 4 Cardinal Asphalt Roads + Curbs + Streetlamps
   const roadMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.85 });
   const dashMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
-  const roadNS = new THREE.Mesh(new THREE.BoxGeometry(11, 0.14, 536), roadMat);
+  const lampGlow = new THREE.MeshBasicMaterial({ color: 0xfef9c3 });
+
+  const roadNS = new THREE.Mesh(new THREE.BoxGeometry(12, 0.14, 536), roadMat);
   roadNS.position.y = 0.02;
   roadNS.receiveShadow = true;
-  const roadEW = new THREE.Mesh(new THREE.BoxGeometry(536, 0.14, 11), roadMat);
+  const roadEW = new THREE.Mesh(new THREE.BoxGeometry(536, 0.14, 12), roadMat);
   roadEW.position.y = 0.02;
   roadEW.receiveShadow = true;
   scene.add(roadNS, roadEW);
 
-  for (let d = 32; d <= 250; d += 14) {
+  for (let d = 34; d <= 246; d += 14) {
     [
       [0, d, 0.4, 5.5],
       [0, -d, 0.4, 5.5],
@@ -203,32 +319,109 @@ function buildArenaLandmarks() {
       dash.position.set(x, 0.03, z);
       scene.add(dash);
     });
+
+    // Streetlamps every 42m along the 4 roads (full human scale: 8.5m tall!)
+    if (d % 42 === 34 % 42) {
+      [
+        [7.5, d, 0],
+        [-7.5, -d, Math.PI],
+        [d, -7.5, Math.PI / 2],
+        [-d, 7.5, -Math.PI / 2],
+      ].forEach(([lx, lz, rotY]) => {
+        const lamp = new THREE.Group();
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.22, 8.5, 6), darkMetal);
+        post.position.y = 4.25;
+        post.castShadow = true;
+        const arm = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 2.2), darkMetal);
+        arm.position.set(0, 8.4, -0.9);
+        const bulb = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.14, 0.9), lampGlow);
+        bulb.position.set(0, 8.28, -1.7);
+        lamp.add(post, arm, bulb);
+        lamp.position.set(lx, 0, lz);
+        lamp.rotation.y = rotY;
+        scene.add(lamp);
+      });
+    }
   }
 
-  // 8 Stadium Floodlight Towers around the 540m perimeter
-  const poleMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.6, roughness: 0.4 });
-  const lampMat = new THREE.MeshBasicMaterial({ color: 0xfef9c3 });
+  // 4 Massive Stadium Bleacher Grandstands outside the 410m ring
+  const seatMat = new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.7 });
+  [
+    [0, -245, 0],
+    [0, 245, Math.PI],
+    [-245, 0, Math.PI / 2],
+    [245, 0, -Math.PI / 2],
+  ].forEach(([gx, gz, rot]) => {
+    const stand = new THREE.Group();
+    for (let tier = 0; tier < 5; tier++) {
+      const step = new THREE.Mesh(new THREE.BoxGeometry(96, 2.2, 3.2), tier % 2 === 0 ? concreteMat : seatMat);
+      step.position.set(0, 1.1 + tier * 2.2, -tier * 3.0);
+      step.castShadow = true;
+      step.receiveShadow = true;
+      stand.add(step);
+    }
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(100, 0.8, 18), darkMetal);
+    roof.position.set(0, 17, -6);
+    roof.rotation.x = 0.15;
+    stand.add(roof);
+    stand.position.set(gx, 0, gz);
+    stand.rotation.y = rot;
+    scene.add(stand);
+  });
+
+  // 8 Stadium Floodlight Towers
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
-    const x = Math.cos(a) * 248;
-    const z = Math.sin(a) * 248;
     const tower = new THREE.Group();
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.5, 38, 8), poleMat);
-    pole.position.y = 19;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.6, 42, 8), darkMetal);
+    pole.position.y = 21;
     pole.castShadow = true;
-    const head = new THREE.Mesh(new THREE.BoxGeometry(9, 3.2, 2.2), poleMat);
-    head.position.set(0, 38, 0);
-    const bulbs = new THREE.Mesh(new THREE.BoxGeometry(8.2, 2.4, 0.4), lampMat);
-    bulbs.position.set(0, 38, 1.15);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(10, 3.5, 2.2), darkMetal);
+    head.position.set(0, 42, 0);
+    const bulbs = new THREE.Mesh(new THREE.BoxGeometry(9.2, 2.6, 0.4), lampGlow);
+    bulbs.position.set(0, 42, 1.15);
     tower.add(pole, head, bulbs);
-    tower.position.set(x, 0, z);
+    tower.position.set(Math.cos(a) * 248, 0, Math.sin(a) * 248);
     tower.lookAt(0, 0, 0);
     scene.add(tower);
   }
-}
-buildArenaLandmarks();
 
-// --- Natural Tree Groves, Rock Outcrops, Concrete Barriers & Grab-Anchor Bollards ---
+  // Shipping Containers & Tactical Cover Props inside the 410m Arena
+  const containerColors = [0xb91c1c, 0x1d4ed8, 0xd97706, 0x0f766e];
+  [
+    [55, 48, 0.3],
+    [-68, 52, 1.1],
+    [72, -64, -0.6],
+    [-58, -74, 0.8],
+    [125, 92, 0.2],
+    [-118, 105, 1.4],
+    [110, -122, -0.4],
+    [-130, -88, 0.9],
+  ].forEach(([cx, cz, ry], idx) => {
+    const cGroup = new THREE.Group();
+    const col = containerColors[idx % containerColors.length];
+    const box = new THREE.Mesh(
+      new THREE.BoxGeometry(3.2, 3.0, 9.0),
+      new THREE.MeshStandardMaterial({ color: col, roughness: 0.65, metalness: 0.25 })
+    );
+    box.position.y = 1.5;
+    box.castShadow = true;
+    box.receiveShadow = true;
+    cGroup.add(box);
+    // Corrugated steel roof ribs
+    for (let r = -3.8; r <= 3.8; r += 1.2) {
+      const rib = new THREE.Mesh(new THREE.BoxGeometry(3.3, 0.14, 0.25), darkMetal);
+      rib.position.set(0, 3.05, r);
+      cGroup.add(rib);
+    }
+    cGroup.position.set(cx, 0, cz);
+    cGroup.rotation.y = ry;
+    scene.add(cGroup);
+  });
+}
+buildFullScaleArena();
+
+// --- Natural Trees, Bushes, Rocks & 12 Grab-Anchor Bollards ---
 function buildEnvironmentProps() {
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.92 });
   const pineMat = new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.82, flatShading: true });
@@ -242,40 +435,38 @@ function buildEnvironmentProps() {
     seed = (seed * 16807) % 2147483647;
     return (seed - 1) / 2147483646;
   };
+  const isBlocked = (x, z) => Math.hypot(x, z) < 34 || Math.abs(x) < 14 || Math.abs(z) < 14;
 
-  const isOnRoadOrPlaza = (x, z) => Math.hypot(x, z) < 32 || Math.abs(x) < 12 || Math.abs(z) < 12;
-
-  // 80 Stylized Trees (Pine + Oak mix)
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 85; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 38 + rand() * 195;
+    const r = 40 + rand() * 190;
     const x = Math.cos(a) * r;
     const z = Math.sin(a) * r;
-    if (isOnRoadOrPlaza(x, z)) continue;
+    if (isBlocked(x, z)) continue;
 
     const tree = new THREE.Group();
-    const scale = 0.85 + rand() * 0.75;
+    const scale = 1.0 + rand() * 0.7; // Full-scale 8m-15m tall trees!
     if (i % 2 === 0) {
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.75, 3.8, 7), trunkMat);
-      trunk.position.y = 1.9;
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.75, 4.0, 7), trunkMat);
+      trunk.position.y = 2.0;
       trunk.castShadow = true;
-      const c1 = new THREE.Mesh(new THREE.ConeGeometry(3.2, 5.2, 7), pineMat);
-      c1.position.y = 5.2;
+      const c1 = new THREE.Mesh(new THREE.ConeGeometry(3.4, 5.4, 7), pineMat);
+      c1.position.y = 5.4;
       c1.castShadow = true;
-      const c2 = new THREE.Mesh(new THREE.ConeGeometry(2.4, 4.4, 7), pineMat);
-      c2.position.y = 8.0;
+      const c2 = new THREE.Mesh(new THREE.ConeGeometry(2.5, 4.6, 7), pineMat);
+      c2.position.y = 8.4;
       c2.castShadow = true;
       const c3 = new THREE.Mesh(new THREE.ConeGeometry(1.5, 3.2, 7), pineMat);
-      c3.position.y = 10.3;
+      c3.position.y = 10.8;
       c3.castShadow = true;
       tree.add(trunk, c1, c2, c3);
     } else {
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.8, 4.2, 7), trunkMat);
-      trunk.position.y = 2.1;
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.85, 4.4, 7), trunkMat);
+      trunk.position.y = 2.2;
       trunk.castShadow = true;
-      const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(3.2, 1), oakMat);
-      crown.position.y = 6.0;
-      crown.scale.set(1.1, 0.85, 1.1);
+      const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(3.4, 1), oakMat);
+      crown.position.y = 6.4;
+      crown.scale.set(1.15, 0.85, 1.15);
       crown.castShadow = true;
       tree.add(trunk, crown);
     }
@@ -284,15 +475,14 @@ function buildEnvironmentProps() {
     scene.add(tree);
   }
 
-  // 36 Rock Outcrops & Concrete Cover Barriers
-  for (let i = 0; i < 36; i++) {
+  for (let i = 0; i < 40; i++) {
     const a = rand() * Math.PI * 2;
     const r = 40 + rand() * 175;
     const x = Math.cos(a) * r;
     const z = Math.sin(a) * r;
-    if (isOnRoadOrPlaza(x, z)) continue;
+    if (isBlocked(x, z)) continue;
 
-    if (i < 22) {
+    if (i < 26) {
       const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(1.6 + rand() * 2.0, 0), rockMat);
       rock.position.set(x, 0.9, z);
       rock.scale.set(1.3, 0.75, 1.1);
@@ -310,7 +500,6 @@ function buildEnvironmentProps() {
     }
   }
 
-  // 12 Industrial Grab-Anchor Bollards (arranged symmetrically at 75m & 145m)
   [75, 145].forEach((rad) => {
     for (let k = 0; k < 6; k++) {
       const a = (k / 6) * Math.PI * 2 + 0.35;
@@ -328,7 +517,7 @@ function buildEnvironmentProps() {
 }
 buildEnvironmentProps();
 
-// --- 410m Red Ring (Crisp Ground Border + Subtle Translucent Energy Barrier) ---
+// --- 410m Red Ring ---
 const ringGround = new THREE.Mesh(
   new THREE.RingGeometry(0.986, 1.0, 128).rotateX(-Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide })
@@ -349,44 +538,37 @@ ringWall.position.y = 5;
 ringWall.scale.set(205, 1, 205);
 scene.add(ringWall);
 
-// --- 250 Articulated Ragdoll Agents (5 InstancedMeshes = 60 FPS) ---
-const torsoMesh = new THREE.InstancedMesh(
-  new THREE.BoxGeometry(0.95, 1.2, 0.55),
-  new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.08 }),
-  NUM_AGENTS
-);
-torsoMesh.castShadow = true;
+// --- Instantiate 250 Super-Detailed 64-Part Low-Poly Mechs (6 InstancedMeshes = 60 FPS!) ---
+const mechGeos = buildDetailedMechGeometries();
+const mechMat = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 0.42,
+  metalness: 0.35,
+  flatShading: true,
+});
 
-const headMesh = new THREE.InstancedMesh(
-  new THREE.SphereGeometry(0.42, 10, 10),
-  new THREE.MeshStandardMaterial({ roughness: 0.4 }),
-  NUM_AGENTS
-);
-headMesh.castShadow = true;
+const torsoMesh = new THREE.InstancedMesh(mechGeos.torso, mechMat, NUM_AGENTS);
+const headMesh = new THREE.InstancedMesh(mechGeos.head, mechMat, NUM_AGENTS);
+const armLMesh = new THREE.InstancedMesh(mechGeos.armL, mechMat, NUM_AGENTS);
+const armRMesh = new THREE.InstancedMesh(mechGeos.armR, mechMat, NUM_AGENTS);
+const legLMesh = new THREE.InstancedMesh(mechGeos.legL, mechMat, NUM_AGENTS);
+const legRMesh = new THREE.InstancedMesh(mechGeos.legR, mechMat, NUM_AGENTS);
 
-const legGeo = new THREE.BoxGeometry(0.32, 0.85, 0.32);
-const legMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6 });
-const legLMesh = new THREE.InstancedMesh(legGeo, legMat, NUM_AGENTS);
-const legRMesh = new THREE.InstancedMesh(legGeo, legMat, NUM_AGENTS);
-legLMesh.castShadow = true;
-legRMesh.castShadow = true;
-
-const armGeo = new THREE.BoxGeometry(0.26, 0.78, 0.26);
-const armMat = new THREE.MeshStandardMaterial({ roughness: 0.5 });
-const armLMesh = new THREE.InstancedMesh(armGeo, armMat, NUM_AGENTS);
-const armRMesh = new THREE.InstancedMesh(armGeo, armMat, NUM_AGENTS);
-
-scene.add(torsoMesh, headMesh, legLMesh, legRMesh, armLMesh, armRMesh);
+[torsoMesh, headMesh, armLMesh, armRMesh, legLMesh, legRMesh].forEach((m) => {
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+});
 
 // Custom Agent #000 Golden Crown & Aura
 const customGroup = new THREE.Group();
 const crownMesh = new THREE.Mesh(
-  new THREE.TorusGeometry(0.85, 0.13, 8, 24).rotateX(Math.PI / 2),
+  new THREE.TorusGeometry(0.75, 0.1, 8, 24).rotateX(Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xf59e0b })
 );
-crownMesh.position.y = 2.25;
+crownMesh.position.y = 2.75;
 const auraMesh = new THREE.Mesh(
-  new THREE.RingGeometry(1.5, 2.2, 32).rotateX(-Math.PI / 2),
+  new THREE.RingGeometry(1.4, 2.0, 32).rotateX(-Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.75, side: THREE.DoubleSide })
 );
 auraMesh.position.y = 0.22;
@@ -458,19 +640,13 @@ const disGroup = new THREE.Group();
 disGroup.visible = false;
 scene.add(disGroup);
 
-// 1. Tornado (Layered swirling translucent cloud rings — NO wireframe!)
 const tornadoGroup = new THREE.Group();
 const tornadoRings = [];
 for (let i = 0; i < 12; i++) {
   const r = 4.5 + i * 2.1;
   const ring = new THREE.Mesh(
     new THREE.TorusGeometry(r, 1.4 + i * 0.15, 8, 24).rotateX(Math.PI / 2),
-    new THREE.MeshStandardMaterial({
-      color: 0xd1d5db,
-      transparent: true,
-      opacity: 0.42 - i * 0.02,
-      roughness: 1.0,
-    })
+    new THREE.MeshStandardMaterial({ color: 0xd1d5db, transparent: true, opacity: 0.42 - i * 0.02, roughness: 1.0 })
   );
   ring.position.y = 2 + i * 4.5;
   tornadoGroup.add(ring);
@@ -479,7 +655,6 @@ for (let i = 0; i < 12; i++) {
 tornadoGroup.visible = false;
 disGroup.add(tornadoGroup);
 
-// 2. Tsunami Water Wall
 const tsunamiGroup = new THREE.Group();
 const waveBody = new THREE.Mesh(
   new THREE.BoxGeometry(220, 18, 16),
@@ -495,7 +670,6 @@ tsunamiGroup.add(waveBody, waveFoam);
 tsunamiGroup.visible = false;
 disGroup.add(tsunamiGroup);
 
-// 3. Black Hole + Orbital Laser
 const blackHoleGroup = new THREE.Group();
 const bhCore = new THREE.Mesh(new THREE.SphereGeometry(6.5, 24, 24), new THREE.MeshBasicMaterial({ color: 0x020617 }));
 bhCore.position.y = 10;
@@ -513,7 +687,6 @@ blackHoleGroup.add(bhCore, bhDisk1, orbitalLaser);
 blackHoleGroup.visible = false;
 disGroup.add(blackHoleGroup);
 
-// 4. Arena Sweeper Arm (hidden until Category 2!)
 const sweepPivot = new THREE.Group();
 const sweepHub = new THREE.Mesh(
   new THREE.CylinderGeometry(3.5, 4.2, 5, 16),
@@ -529,7 +702,6 @@ sweepPivot.add(sweepHub, sweepArm);
 sweepPivot.visible = false;
 scene.add(sweepPivot);
 
-// 5. Shockwave Pulse Ring (Category 4 & 5)
 const pulseRing = new THREE.Mesh(
   new THREE.RingGeometry(14, 18, 48).rotateX(-Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xf97316, side: THREE.DoubleSide, transparent: true, opacity: 0.75 })
@@ -538,10 +710,9 @@ pulseRing.position.y = 0.35;
 pulseRing.visible = false;
 disGroup.add(pulseRing);
 
-// --- State & Smooth 60 FPS Interpolation ---
+// --- State & Mech Rendering ---
 let followCustom = false;
 let demoActive = false;
-let hasLiveTelemetry = false;
 let ws = null;
 const dummy = new THREE.Object3D();
 const color = new THREE.Color();
@@ -550,79 +721,85 @@ function renderAgentsFromArray(agents) {
   for (let i = 0; i < agents.length && i < NUM_AGENTS; i++) {
     const [x, y, z, yaw, hp, alive, grabTarget, legL = 0, legR = 0] = agents[i];
     if (!alive) {
-      dummy.position.set(0, -120, 0);
+      dummy.position.set(0, -140, 0);
       dummy.scale.setScalar(0.001);
       dummy.updateMatrix();
       torsoMesh.setMatrixAt(i, dummy.matrix);
       headMesh.setMatrixAt(i, dummy.matrix);
-      legLMesh.setMatrixAt(i, dummy.matrix);
-      legRMesh.setMatrixAt(i, dummy.matrix);
       armLMesh.setMatrixAt(i, dummy.matrix);
       armRMesh.setMatrixAt(i, dummy.matrix);
+      legLMesh.setMatrixAt(i, dummy.matrix);
+      legRMesh.setMatrixAt(i, dummy.matrix);
       if (i === 0) customGroup.visible = false;
       continue;
     }
 
+    const baseY = y + 0.35;
     const sinY = Math.sin(yaw);
     const cosY = Math.cos(yaw);
 
-    dummy.position.set(x, y + 0.35, z);
+    // Torso
+    dummy.position.set(x, baseY + 0.2, z);
     dummy.rotation.set(0, yaw, 0);
-    dummy.scale.setScalar(1);
+    dummy.scale.setScalar(1.0);
     dummy.updateMatrix();
     torsoMesh.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(x, y + 1.32, z);
+    // Head
+    dummy.position.set(x, baseY + 1.05, z);
     dummy.rotation.set(0, yaw, 0);
     dummy.updateMatrix();
     headMesh.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(x - cosY * 0.25, y - 0.5, z + sinY * 0.25);
+    // Left & Right Articulated Legs
+    dummy.position.set(x - cosY * 0.28, baseY - 0.58, z + sinY * 0.28);
     dummy.rotation.set(legL, yaw, 0);
     dummy.updateMatrix();
     legLMesh.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(x + cosY * 0.25, y - 0.5, z - sinY * 0.25);
+    dummy.position.set(x + cosY * 0.28, baseY - 0.58, z - sinY * 0.28);
     dummy.rotation.set(legR, yaw, 0);
     dummy.updateMatrix();
     legRMesh.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(x - cosY * 0.65, y + 0.42, z + sinY * 0.65);
-    dummy.rotation.set(grabTarget >= 0 ? -1.35 : -legR * 0.7, yaw, 0);
+    // Left & Right Articulated Arms (raised forward when grabbing!)
+    dummy.position.set(x - cosY * 0.62, baseY + 0.42, z + sinY * 0.62);
+    dummy.rotation.set(grabTarget >= 0 ? -1.4 : -legR * 0.75, yaw, 0);
     dummy.updateMatrix();
     armLMesh.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(x + cosY * 0.65, y + 0.42, z - sinY * 0.65);
-    dummy.rotation.set(grabTarget >= 0 ? -1.35 : -legL * 0.7, yaw, 0);
+    dummy.position.set(x + cosY * 0.62, baseY + 0.42, z - sinY * 0.62);
+    dummy.rotation.set(grabTarget >= 0 ? -1.4 : -legL * 0.75, yaw, 0);
     dummy.updateMatrix();
     armRMesh.setMatrixAt(i, dummy.matrix);
 
     if (i === 0) {
-      color.setHex(0xf59e0b);
+      color.setHex(0xfbbf24); // Custom #000 Gold Mech
       customGroup.visible = true;
       customGroup.position.set(x, y, z);
-      if (followCustom) controls.target.set(x, y + 1.2, z);
+      if (followCustom) controls.target.set(x, y + 1.5, z);
     } else {
-      color.setHSL(0.36 * (hp / 100), 0.85, 0.5);
+      color.setHSL(0.36 * (hp / 100), 0.75, 0.78);
     }
     torsoMesh.setColorAt(i, color);
     headMesh.setColorAt(i, color);
     armLMesh.setColorAt(i, color);
     armRMesh.setColorAt(i, color);
+    legLMesh.setColorAt(i, color);
+    legRMesh.setColorAt(i, color);
   }
 
-  [torsoMesh, headMesh, legLMesh, legRMesh, armLMesh, armRMesh].forEach((m) => {
+  [torsoMesh, headMesh, armLMesh, armRMesh, legLMesh, legRMesh].forEach((m) => {
     m.instanceMatrix.needsUpdate = true;
     if (m.instanceColor) m.instanceColor.needsUpdate = true;
   });
 }
 
-// Initial clean starting formation before live telemetry arrives
 function renderStartingFormation() {
   const initAgents = [];
   for (let i = 0; i < NUM_AGENTS; i++) {
     const a = (i / NUM_AGENTS) * Math.PI * 2;
-    const ringLayer = 38 + (i % 6) * 26;
+    const ringLayer = 32 + (i % 6) * 26;
     initAgents.push([Math.cos(a) * ringLayer, 1.1, Math.sin(a) * ringLayer, -a + Math.PI / 2, 100, 1, -1, 0, 0]);
   }
   renderAgentsFromArray(initAgents);
@@ -630,7 +807,6 @@ function renderStartingFormation() {
 renderStartingFormation();
 
 function applyTelemetryFrame(frame) {
-  hasLiveTelemetry = true;
   document.getElementById("round-num").textContent = frame.round;
   document.getElementById("alive-count").textContent = `${frame.aliveCount} / 250`;
   document.getElementById("ring-diam").textContent = `${(frame.ringRadius * 2).toFixed(1)} m`;
@@ -795,9 +971,7 @@ function animate() {
   }
   crownMesh.rotation.z += 0.03;
 
-  if (demoActive && !hasLiveTelemetry) runDemoStep();
-  else if (demoActive) runDemoStep();
-
+  if (demoActive) runDemoStep();
   controls.update();
   renderer.render(scene, camera);
 }

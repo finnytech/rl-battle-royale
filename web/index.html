@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RL Battle Royale — 250 Agents | 410m Red Ring (TPU v5e Live)</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="status-dot" class="dot offline"></span>
+      <h1>RL BATTLE ROYALE <small>250 AGENTS · TPU v5e</small></h1>
+    </div>
+    <div class="metrics">
+      <div class="pill">ROUND <strong id="round-num">1</strong></div>
+      <div class="pill">ALIVE <strong id="alive-count">250 / 250</strong></div>
+      <div class="pill">RING <strong id="ring-diam">410.0 m</strong></div>
+      <div class="pill warn">SHRINK IN <strong id="shrink-timer">20.0 s</strong></div>
+    </div>
+    <div class="controls">
+      <input id="ws-url" type="text" placeholder="wss://your-worker.workers.dev/ws" />
+      <button id="btn-connect">Connect</button>
+      <button id="btn-follow" class="accent">Follow Custom #000</button>
+      <button id="btn-demo">Demo Mode</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="viewport-wrap">
+      <div id="canvas-container"></div>
+      <div id="disaster-banner" class="disaster-banner">
+        <span class="tag">ACTIVE DISASTER</span>
+        <strong id="disaster-name">Waiting for telemetry...</strong>
+        <span id="disaster-timer">--s</span>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="card">
+        <h2>Custom Engine #000 (<code>training.py</code>)</h2>
+        <div class="custom-stats">
+          <div>HP: <strong id="custom-hp">100.0</strong></div>
+          <div>Wins: <strong id="custom-wins">0</strong></div>
+          <div>Status: <strong id="custom-alive">ALIVE</strong></div>
+        </div>
+        <div class="attn-bars">
+          <label>Self <progress id="attn-0" max="1" value="0.25"></progress></label>
+          <label>Ring <progress id="attn-1" max="1" value="0.25"></progress></label>
+          <label>Cars <progress id="attn-2" max="1" value="0.25"></progress></label>
+          <label>Disaster <progress id="attn-3" max="1" value="0.25"></progress></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Leaderboard (Top 10)</h2>
+        <table class="lb-table">
+          <thead>
+            <tr><th>Agent</th><th>HP</th><th>Wins</th><th>State</th></tr>
+          </thead>
+          <tbody id="leaderboard-body"></tbody>
+        </table>
+      </div>
+
+      <div class="card killfeed-card">
+        <h2>Live Kill-Feed & Events</h2>
+        <ul id="kill-feed"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

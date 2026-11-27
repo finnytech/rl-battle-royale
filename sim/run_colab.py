@@ -173,6 +173,7 @@ def main() -> None:
     prev_alive = np.ones(cfg.num_agents, dtype=bool)
     prev_dis_id = int(state.disaster.disaster_id)
     rollout_len = 64
+    last_status_log = time.time()
 
     try:
         while True:
@@ -213,6 +214,15 @@ def main() -> None:
                     prev_dis_id = cur_dis_id
 
                 telemetry.push_frame(_pack_frame(state, last_attn, round_wins, cfg, events))
+
+                now = time.time()
+                if now - last_status_log >= 5.0:
+                    print(
+                        f"[Sim] Round #{state.round_num} | Alive: {int(np.sum(cur_alive))}/250 | "
+                        f"Ring: {state.ring_radius * 2:.1f}m | Frames sent: {telemetry._sent_count} | Err: {telemetry._error_count}",
+                        flush=True,
+                    )
+                    last_status_log = now
 
                 if done:
                     winners = np.where(cur_alive)[0]

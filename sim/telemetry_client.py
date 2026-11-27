@@ -32,11 +32,19 @@ class TelemetryClient:
 
     def __init__(self, worker_ingest_url: str, api_key: str | None = None, max_queue: int = 4):
         self.url = worker_ingest_url.rstrip("/")
-        self.api_key = api_key if api_key is not None else get_ingest_key()
+        self.api_key = (api_key if api_key is not None else get_ingest_key()).strip()
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max_queue)
         self._stop = threading.Event()
         self._sent_count = 0
         self._error_count = 0
+        self._connected_logged = False
+        self._last_err_log = 0.0
+
+        if not self.api_key:
+            print("[Telemetry] WARNING: SIM_INGEST_KEY is empty! Telemetry will not be sent.")
+        else:
+            print(f"[Telemetry] Target: {self.url} (key len={len(self.api_key)})")
+
         self._thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._thread.start()
 
@@ -53,6 +61,12 @@ class TelemetryClient:
             self._queue.put_nowait(payload)
         except queue.Full:
             pass
+
+    def _log_error(self, msg: str) -> None:
+        now = time.time()
+        if now - self._last_err_log > 5.0:
+            print(f"[Telemetry] ERROR: {msg}")
+            self._last_err_log = now
 
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
@@ -73,14 +87,27 @@ class TelemetryClient:
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=2.5) as resp:
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
                     if 200 <= resp.status < 300:
                         self._sent_count += 1
+                        if not self._connected_logged:
+                            print(f"[Telemetry] LIVE! Connected to {self.url} (HTTP {resp.status})")
+                            self._connected_logged = True
                     else:
                         self._error_count += 1
-            except urllib.error.URLError:
+                        self._log_error(f"Unexpected HTTP {resp.status}")
+            except urllib.error.HTTPError as e:
                 self._error_count += 1
-                time.sleep(0.2)
+                self._log_error(f"HTTP {e.code} {e.reason} (check SIM_INGEST_KEY)")
+                time.sleep(0.5)
+            except urllib.error.URLError as e:
+                self._error_count += 1
+                self._log_error(f"Network error: {e.reason}")
+                time.sleep(0.5)
+            except Exception as e:
+                self._error_count += 1
+                self._log_error(str(e))
+                time.sleep(0.5)
 
     def close(self) -> None:
         self._stop.set()

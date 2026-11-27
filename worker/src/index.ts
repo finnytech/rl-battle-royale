@@ -39,8 +39,8 @@ export default {
     const room = env.SIM_ROOM.get(roomId);
 
     if (url.pathname === "/api/ingest" && request.method === "POST") {
-      const providedKey = request.headers.get("X-Sim-Key") ?? "";
-      const expectedKey = env.SIM_INGEST_KEY ?? "";
+      const providedKey = (request.headers.get("X-Sim-Key") ?? "").trim();
+      const expectedKey = (env.SIM_INGEST_KEY ?? "").trim();
       if (!expectedKey || !timingSafeEqual(providedKey, expectedKey)) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401,
